@@ -1,0 +1,130 @@
+services:
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: instagram-migration-worker
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - APP_ENV=${APP_ENV:-production}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - DATA_DIR=/data
+      - TZ=${TZ:-Africa/Douala}
+      - INTERNAL_API_TOKEN=${INTERNAL_API_TOKEN}
+      - DASHBOARD_ADMIN_USERNAME=${DASHBOARD_ADMIN_USERNAME:-admin}
+      - DASHBOARD_ADMIN_PASSWORD=${DASHBOARD_ADMIN_PASSWORD}
+      - DASHBOARD_SESSION_SECRET=${DASHBOARD_SESSION_SECRET}
+      - DASHBOARD_COOKIE_SECURE=${DASHBOARD_COOKIE_SECURE:-true}
+      - SOURCE_INSTAGRAM_USERNAME=${SOURCE_INSTAGRAM_USERNAME:-}
+      - DESTINATION_INSTAGRAM_ACCOUNT_ID=${DESTINATION_INSTAGRAM_ACCOUNT_ID:-}
+      - DESTINATION_INSTAGRAM_USERNAME=${DESTINATION_INSTAGRAM_USERNAME:-}
+      - PUBLISHING_PROVIDER=${PUBLISHING_PROVIDER:-manual}
+      - AUTO_PUBLISH_ENABLED=${AUTO_PUBLISH_ENABLED:-false}
+      - INSTAGRAM_GRAPH_API_VERSION=${INSTAGRAM_GRAPH_API_VERSION:-v27.0}
+      - INSTAGRAM_ACCESS_TOKEN=${INSTAGRAM_ACCESS_TOKEN:-}
+      - INSTAGRAM_UPLOAD_MODE=${INSTAGRAM_UPLOAD_MODE:-resumable}
+      - PUBLIC_MEDIA_BASE_URL=${PUBLIC_MEDIA_BASE_URL:-}
+      - INSTAGRAM_SHARE_TO_FEED=${INSTAGRAM_SHARE_TO_FEED:-true}
+      - PUBLISHING_INTERVAL_HOURS=${PUBLISHING_INTERVAL_HOURS:-24}
+      - PREFERRED_PUBLISH_TIME=${PREFERRED_PUBLISH_TIME:-10:00}
+      - MIGRATION_ORDERING=${MIGRATION_ORDERING:-oldest_first}
+      - CAPTION_TRANSFORM_ENABLED=${CAPTION_TRANSFORM_ENABLED:-false}
+      - CAPTION_PREFIX=${CAPTION_PREFIX:-}
+      - CAPTION_SUFFIX=${CAPTION_SUFFIX:-}
+      - CAPTION_STRIP_HASHTAGS=${CAPTION_STRIP_HASHTAGS:-false}
+      - MIN_FREE_DISK_SPACE_MB=${MIN_FREE_DISK_SPACE_MB:-2048}
+      - PUBLISHED_MEDIA_RETENTION_DAYS=${PUBLISHED_MEDIA_RETENTION_DAYS:-7}
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-30}
+      - BACKUP_RETENTION_DAYS=${BACKUP_RETENTION_DAYS:-30}
+      - MAX_INFRA_RETRIES=${MAX_INFRA_RETRIES:-3}
+      - INSTALOADER_ENABLED=${INSTALOADER_ENABLED:-false}
+      - INSTALOADER_SESSION_FILE=${INSTALOADER_SESSION_FILE:-}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - TELEGRAM_AUTHORIZED_ADMIN_IDS=${TELEGRAM_AUTHORIZED_ADMIN_IDS:-}
+      - TELEGRAM_WEBHOOK_SECRET=${TELEGRAM_WEBHOOK_SECRET:-}
+    volumes:
+      - migration_data:/data
+    ports:
+      # Bound to 127.0.0.1 by default so internal API & dashboard are NOT exposed
+      # directly on public VPS interfaces. Access via Coolify reverse proxy (HTTPS)
+      # or private SSH tunnel (ssh -L 8000:127.0.0.1:8000 user@vps).
+      - "${WORKER_BIND_HOST:-127.0.0.1}:${WORKER_HOST_PORT:-8000}:8000"
+    networks:
+      - migration_internal
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 768M
+        reservations:
+          cpus: "0.25"
+          memory: 192M
+    security_opt:
+      - no-new-privileges:true
+
+  n8n:
+    # Verified current stable n8n Community Edition release (matches n8nio/n8n:stable)
+    image: n8nio/n8n:3.7.6
+    container_name: instagram-migration-n8n
+    restart: unless-stopped
+    depends_on:
+      worker:
+        condition: service_healthy
+    environment:
+      - N8N_HOST=${N8N_HOST:-localhost}
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - WEBHOOK_URL=${WEBHOOK_URL:-http://localhost:5678/}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - GENERIC_TIMEZONE=${GENERIC_TIMEZONE:-Africa/Douala}
+      - TZ=${TZ:-Africa/Douala}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      # Security hardening: keep Execute Command disabled; use HTTP Request node -> http://worker:8000
+      - NODES_EXCLUDE=["n8n-nodes-base.executeCommand","n8n-nodes-base.localFileTrigger"]
+      - EXECUTIONS_DATA_PRUNE=true
+      - EXECUTIONS_DATA_MAX_AGE=336
+      - N8N_DIAGNOSTICS_ENABLED=false
+      - N8N_PERSONALIZATION_ENABLED=false
+    volumes:
+      - n8n_data:/home/node/.n8n
+    ports:
+      # Bound to 127.0.0.1 by default; expose behind Coolify HTTPS or SSH tunnel.
+      - "${N8N_BIND_HOST:-127.0.0.1}:${N8N_HOST_PORT:-5678}:5678"
+    networks:
+      - migration_internal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  migration_internal:
+    driver: bridge
+
+volumes:
+  migration_data:
+    driver: local
+  n8n_data:
+    driver: local

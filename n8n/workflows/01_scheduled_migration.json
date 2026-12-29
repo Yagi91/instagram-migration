@@ -1,0 +1,204 @@
+{
+  "name": "01 - Scheduled Instagram Migration (Every 24h)",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Douala",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "nodes": [
+    {
+      "id": "schedule-trigger",
+      "name": "Daily Schedule (10:00 Africa/Douala)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 300],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "check-status",
+      "name": "Check Worker Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "http://worker:8000/api/status",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_WORKER_API_CREDENTIAL_ID",
+          "name": "Worker Internal API Auth"
+        }
+      }
+    },
+    {
+      "id": "if-idle",
+      "name": "Is Worker Idle & Active?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [700, 300],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-idle",
+              "leftValue": "={{ $json.worker_status }}",
+              "rightValue": "idle",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "trigger-next",
+      "name": "Start Next Migration (Async)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [940, 220],
+      "parameters": {
+        "method": "POST",
+        "url": "http://worker:8000/api/migrations/next?async_mode=true",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"force_publish\": false}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_WORKER_API_CREDENTIAL_ID",
+          "name": "Worker Internal API Auth"
+        }
+      }
+    },
+    {
+      "id": "wait-poll",
+      "name": "Wait 10s Before Polling",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1180, 220],
+      "parameters": {
+        "amount": 10,
+        "unit": "seconds"
+      }
+    },
+    {
+      "id": "poll-job",
+      "name": "Poll Job Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1420, 220],
+      "parameters": {
+        "method": "GET",
+        "url": "=http://worker:8000/api/jobs/{{ $json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_WORKER_API_CREDENTIAL_ID",
+          "name": "Worker Internal API Auth"
+        }
+      }
+    },
+    {
+      "id": "if-still-running",
+      "name": "Job Still Running?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1660, 220],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-running",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "RUNNING",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-queued",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "QUEUED",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "or"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily Schedule (10:00 Africa/Douala)": {
+      "main": [[{ "node": "Check Worker Status", "type": "main", "index": 0 }]]
+    },
+    "Check Worker Status": {
+      "main": [[{ "node": "Is Worker Idle & Active?", "type": "main", "index": 0 }]]
+    },
+    "Is Worker Idle & Active?": {
+      "main": [
+        [{ "node": "Start Next Migration (Async)", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Start Next Migration (Async)": {
+      "main": [[{ "node": "Wait 10s Before Polling", "type": "main", "index": 0 }]]
+    },
+    "Wait 10s Before Polling": {
+      "main": [[{ "node": "Poll Job Status", "type": "main", "index": 0 }]]
+    },
+    "Poll Job Status": {
+      "main": [[{ "node": "Job Still Running?", "type": "main", "index": 0 }]]
+    },
+    "Job Still Running?": {
+      "main": [
+        [{ "node": "Wait 10s Before Polling", "type": "main", "index": 0 }],
+        []
+      ]
+    }
+  }
+}

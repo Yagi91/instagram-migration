@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Sign In — Instagram Migration{% endblock %}
+{% block body %}
+<main class="auth-shell">
+  <section class="auth-card">
+    <div class="auth-header">
+      <div class="brand-mark">IG</div>
+      <div>
+        <h1>Instagram Migration</h1>
+        <p class="muted">Self-Hosted Content Migration Control</p>
+      </div>
+    </div>
+
+    {% if error %}
+    <div class="alert alert-danger" role="alert">{{ error }}</div>
+    {% endif %}
+
+    <form method="post" action="/login" class="stack-md">
+      <label class="field">
+        <span>Administrator Username</span>
+        <input type="text" name="username" required autocomplete="username" autofocus />
+      </label>
+      <label class="field">
+        <span>Password</span>
+        <input type="password" name="password" required autocomplete="current-password" />
+      </label>
+      <button type="submit" class="btn btn-primary btn-full">Sign In</button>
+    </form>
+
+    <div class="auth-footer">
+      <button type="button" class="btn btn-ghost btn-sm" id="theme-toggle">Toggle Theme</button>
+    </div>
+  </section>
+</main>
+{% endblock %}

@@ -1,0 +1,122 @@
+{
+  "name": "08 - Migration Completion Notification",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Douala"
+  },
+  "nodes": [
+    {
+      "id": "completion-schedule",
+      "name": "Daily at 21:00 Africa/Douala",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 300],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 21,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "get-stats",
+      "name": "Fetch Migration Statistics",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "http://worker:8000/api/statistics",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_WORKER_API_CREDENTIAL_ID",
+          "name": "Worker Internal API Auth"
+        }
+      }
+    },
+    {
+      "id": "if-completed",
+      "name": "All Eligible Videos Published?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [720, 300],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "c-total",
+              "leftValue": "={{ $json.total_discovered }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            },
+            {
+              "id": "c-remaining",
+              "leftValue": "={{ $json.remaining }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "equals" }
+            },
+            {
+              "id": "c-review",
+              "leftValue": "={{ $json.needs_review }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "equals" }
+            },
+            {
+              "id": "c-failed",
+              "leftValue": "={{ $json.failed }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "telegram-complete",
+      "name": "Send Migration Completed Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [980, 220],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=Instagram Migration — Completed\n\nPublished: {{ $json.published }} / {{ $json.total_discovered }} ({{ $json.completion_percentage }}%)\nSkipped: {{ $json.skipped }}\n\nAll eligible videos have been migrated. You may now deactivate the scheduled migration workflow in n8n."
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram Migration Bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily at 21:00 Africa/Douala": {
+      "main": [[{ "node": "Fetch Migration Statistics", "type": "main", "index": 0 }]]
+    },
+    "Fetch Migration Statistics": {
+      "main": [[{ "node": "All Eligible Videos Published?", "type": "main", "index": 0 }]]
+    },
+    "All Eligible Videos Published?": {
+      "main": [
+        [{ "node": "Send Migration Completed Alert", "type": "main", "index": 0 }],
+        []
+      ]
+    }
+  }
+}

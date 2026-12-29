@@ -1,0 +1,56 @@
+{
+  "name": "04 - Daily Migration Report",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Douala"
+  },
+  "nodes": [
+    {
+      "id": "daily-schedule",
+      "name": "Daily at 20:00 Africa/Douala",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 20,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "send-daily-report",
+      "name": "Trigger Worker Daily Telegram Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [520, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "http://worker:8000/api/reports/daily",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_WORKER_API_CREDENTIAL_ID",
+          "name": "Worker Internal API Auth"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily at 20:00 Africa/Douala": {
+      "main": [[{ "node": "Trigger Worker Daily Telegram Summary", "type": "main", "index": 0 }]]
+    }
+  }
+}

@@ -1,0 +1,482 @@
+{% extends "base.html" %}
+{% block title %}Instagram Migration Dashboard{% endblock %}
+{% block body %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-mark">IG</div>
+      <div>
+        <div class="brand-title">Instagram Content Migration</div>
+        <div class="brand-sub">
+          {% if source_username %}@{{ source_username }}{% else %}Source{% endif %}
+          &rarr;
+          {% if destination_username %}@{{ destination_username }}{% else %}Destination{% endif %}
+        </div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span class="status-pill status-{{ worker_status }}" id="worker-status-pill">
+        <span class="dot"></span>
+        Worker: {{ worker_status | upper }}
+      </span>
+      <button type="button" class="btn btn-ghost btn-sm" id="theme-toggle" title="Switch theme">Theme</button>
+      <form method="post" action="/logout" style="display:inline;">
+        <button type="submit" class="btn btn-ghost btn-sm">Sign Out ({{ user }})</button>
+      </form>
+    </div>
+  </div>
+</header>
+
+<main class="container stack-lg">
+  {% if stats.is_paused %}
+  <div class="alert alert-warning" role="alert">
+    <div>
+      <strong>Migration Paused</strong>
+      <div class="muted">{{ stats.pause_reason or "Paused by administrator." }}</div>
+    </div>
+    <button type="button" class="btn btn-primary btn-sm" onclick="resumeMigration()">Resume Migration</button>
+  </div>
+  {% endif %}
+
+  {% if stats.disk_low %}
+  <div class="alert alert-danger" role="alert">
+    <strong>Low VPS Disk Space:</strong> Only {{ "%.1f"|format(stats.free_disk_mb) }} MB free. Importing and downloading are suspended until space is freed.
+  </div>
+  {% endif %}
+
+  {% if stats.last_error %}
+  <div class="alert alert-subtle" role="status">
+    <div>
+      <strong>Latest Error</strong>
+      <div class="mono-sm">{{ stats.last_error }}</div>
+    </div>
+    {% if stats.last_error_at %}
+    <span class="muted text-xs">{{ stats.last_error_at.strftime('%Y-%m-%d %H:%M UTC') }}</span>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  <!-- Progress Overview & Primary Controls -->
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <div>
+        <h2 class="section-title">Migration Progress</h2>
+        <p class="muted text-sm">
+          Provider: <strong>{{ stats.publishing_provider }}</strong>
+          &middot; Auto-publish: <strong>{{ "ON" if stats.auto_publish_enabled else "OFF (Safe Mode)" }}</strong>
+          &middot; Order: <strong>{{ stats.migration_ordering }}</strong>
+          &middot; Interval: <strong>Every {{ stats.publishing_interval_hours }}h ({{ stats.timezone }})</strong>
+        </p>
+      </div>
+      <div class="btn-group wrap">
+        {% if stats.is_paused %}
+        <button type="button" class="btn btn-primary" onclick="resumeMigration()">Resume</button>
+        {% else %}
+        <button type="button" class="btn btn-warning" onclick="openPauseModal()">Pause</button>
+        {% endif %}
+        <button type="button" class="btn btn-primary" onclick="runNextMigration(false)">Run Next</button>
+        <button type="button" class="btn btn-secondary" onclick="runDryRun()">Dry Run</button>
+        <button type="button" class="btn btn-secondary" onclick="openModal('import-modal')">Import Content</button>
+        <button type="button" class="btn btn-secondary" onclick="openModal('schedule-modal')">Schedule &amp; Order</button>
+        <a class="btn btn-ghost" href="/api/export" download>Export CSV</a>
+      </div>
+    </div>
+
+    <div class="progress-wrap">
+      <div class="progress-head">
+        <span><strong>{{ "%.1f"|format(stats.completion_percentage) }}%</strong> Complete</span>
+        <span class="muted">{{ stats.published }} / {{ stats.total_discovered }} videos published</span>
+      </div>
+      <div class="progress-bar">
+        <div class="progress-fill" style="width: {{ stats.completion_percentage }}%"></div>
+      </div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi">
+        <span class="kpi-label">Total Discovered</span>
+        <span class="kpi-val">{{ stats.total_discovered }}</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Published</span>
+        <span class="kpi-val text-success">{{ stats.published }}</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Remaining</span>
+        <span class="kpi-val">{{ stats.remaining }}</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Failed</span>
+        <span class="kpi-val text-danger">{{ stats.failed }}</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Needs Review</span>
+        <span class="kpi-val text-warning">{{ stats.needs_review }}</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Awaiting Approval</span>
+        <span class="kpi-val text-info">{{ stats.awaiting_approval }}</span>
+      </div>
+    </div>
+
+    <div class="meta-grid">
+      <div class="meta-item">
+        <span class="meta-label">Next Scheduled</span>
+        <span class="meta-val">
+          {% if stats.next_scheduled_at %}{{ stats.next_scheduled_at.strftime('%Y-%m-%d %H:%M UTC') }}{% else %}—{% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Last Published</span>
+        <span class="meta-val">
+          {% if stats.last_successful_published_at %}{{ stats.last_successful_published_at.strftime('%Y-%m-%d %H:%M UTC') }}{% else %}None yet{% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Estimated Completion</span>
+        <span class="meta-val">
+          {% if stats.estimated_completion_at %}{{ stats.estimated_completion_at.strftime('%Y-%m-%d %H:%M UTC') }}{% else %}—{% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Available VPS Disk</span>
+        <span class="meta-val">
+          {{ "%.1f"|format(stats.free_disk_mb / 1024) }} GB ({{ "%.0f"|format(stats.free_disk_mb) }} MB)
+        </span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Migration Queue Table -->
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <h2 class="section-title">Migration Queue ({{ total_records }})</h2>
+      <form method="get" action="/" class="filter-bar">
+        <input type="text" name="search" value="{{ search }}" placeholder="Search shortcode or caption..." />
+        <select name="status" onchange="this.form.submit()">
+          <option value="">All Statuses</option>
+          {% for st in all_statuses %}
+          <option value="{{ st }}" {% if status_filter == st %}selected{% endif %}>{{ st }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="btn btn-secondary btn-sm">Filter</button>
+        {% if status_filter or search %}
+        <a href="/" class="btn btn-ghost btn-sm">Clear</a>
+        {% endif %}
+      </form>
+    </div>
+
+    {% if records %}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Video / Shortcode</th>
+            <th>Status</th>
+            <th>Caption</th>
+            <th>Media</th>
+            <th>Original Date</th>
+            <th>Order</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in records %}
+          <tr>
+            <td class="mono-sm">{{ r.id }}</td>
+            <td>
+              <div class="font-medium">{{ r.source_shortcode }}</div>
+              <div class="muted text-xs">@{{ r.source_account }}</div>
+              {% if r.destination_post_url %}
+              <a href="{{ r.destination_post_url }}" target="_blank" rel="noopener" class="link-xs">View Published</a>
+              {% endif %}
+            </td>
+            <td>
+              <span class="badge badge-{{ r.status | lower }}">{{ r.status }}</span>
+              {% if r.attempts > 0 %}
+              <div class="muted text-xs">Attempts: {{ r.attempts }}</div>
+              {% endif %}
+              {% if r.last_error %}
+              <div class="text-danger text-xs truncate-sm" title="{{ r.last_error }}">{{ r.last_error }}</div>
+              {% endif %}
+            </td>
+            <td class="caption-cell">
+              <div class="caption-preview">{{ r.effective_caption or "(no caption)" }}</div>
+            </td>
+            <td class="text-xs muted">
+              {% if r.video_duration %}{{ "%.1f"|format(r.video_duration) }}s<br/>{% endif %}
+              {% if r.media_size %}{{ "%.1f"|format(r.media_size / (1024*1024)) }} MB{% else %}—{% endif %}
+            </td>
+            <td class="text-xs muted">
+              {% if r.original_published_at %}{{ r.original_published_at.strftime('%Y-%m-%d') }}{% else %}—{% endif %}
+            </td>
+            <td>
+              <input
+                type="number"
+                class="order-input"
+                min="0"
+                value="{{ r.manual_order if r.manual_order is not none else '' }}"
+                placeholder="—"
+                onchange="updateOrder({{ r.id }}, this.value)"
+                title="Manual publication order"
+              />
+            </td>
+            <td>
+              <div class="action-wrap">
+                {% if r.local_media_path or r.processed_media_path %}
+                <button type="button" class="btn btn-ghost btn-xs" onclick="openPreview({{ r.id }}, '{{ r.source_shortcode | e }}')">Preview</button>
+                {% endif %}
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  data-caption="{{ r.effective_caption | e }}"
+                  onclick="openCaptionModal({{ r.id }}, this.dataset.caption)"
+                >Caption</button>
+                {% if r.status in ['AWAITING_APPROVAL', 'READY', 'DOWNLOADED', 'PENDING'] %}
+                <button type="button" class="btn btn-primary btn-xs" onclick="openApproveModal({{ r.id }}, '{{ r.source_shortcode | e }}')">Approve</button>
+                {% endif %}
+                {% if r.status == 'NEEDS_REVIEW' %}
+                <button type="button" class="btn btn-warning btn-xs" onclick="openReconcileModal({{ r.id }}, '{{ r.source_shortcode | e }}')">Reconcile</button>
+                {% endif %}
+                {% if r.status in ['FAILED', 'PAUSED', 'SKIPPED'] %}
+                <button type="button" class="btn btn-secondary btn-xs" onclick="retryRecord({{ r.id }})">Retry</button>
+                {% endif %}
+                {% if r.status not in ['PUBLISHED', 'SKIPPED'] %}
+                <button type="button" class="btn btn-ghost btn-xs text-danger" onclick="skipRecord({{ r.id }})">Skip</button>
+                {% endif %}
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty-state">
+      <p>No migration records match the current filter.</p>
+      <button type="button" class="btn btn-primary btn-sm" onclick="openModal('import-modal')">Import Source Videos</button>
+    </div>
+    {% endif %}
+  </section>
+
+  <!-- Recent Activity Log & Maintenance -->
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <h2 class="section-title">Recent Activity Log</h2>
+      <div class="btn-group">
+        <button type="button" class="btn btn-ghost btn-sm" onclick="triggerBackup()">Backup SQLite</button>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="triggerCleanup()">Run Retention Cleanup</button>
+      </div>
+    </div>
+    {% if logs %}
+    <div class="log-list">
+      {% for log in logs %}
+      <div class="log-row">
+        <span class="badge badge-log-{{ log.level | lower }}">{{ log.level }}</span>
+        <span class="mono-sm muted">{{ log.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</span>
+        <span class="font-medium text-xs">{{ log.event_type }}</span>
+        <span class="log-msg">{{ log.message }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted text-sm">No activity events logged yet.</p>
+    {% endif %}
+  </section>
+</main>
+
+<!-- Video Preview Modal -->
+<div class="modal-backdrop" id="preview-modal" hidden>
+  <div class="modal modal-lg">
+    <div class="modal-header">
+      <h3 id="preview-title">Video Preview</h3>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('preview-modal')">&times;</button>
+    </div>
+    <div class="modal-body">
+      <video id="preview-video" controls playsinline style="width:100%;max-height:65vh;border-radius:8px;background:#000;"></video>
+    </div>
+  </div>
+</div>
+
+<!-- Caption Edit Modal -->
+<div class="modal-backdrop" id="caption-modal" hidden>
+  <div class="modal">
+    <div class="modal-header">
+      <h3>Edit Destination Caption</h3>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('caption-modal')">&times;</button>
+    </div>
+    <form onsubmit="submitCaption(event)" class="modal-body stack-md">
+      <input type="hidden" id="caption-record-id" />
+      <label class="field">
+        <span>Destination Caption (original caption remains preserved in database)</span>
+        <textarea id="caption-text" rows="6" maxlength="2200"></textarea>
+      </label>
+      <div class="row-end gap-sm">
+        <button type="button" class="btn btn-ghost" onclick="closeModal('caption-modal')">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Caption</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Approve Publication Modal -->
+<div class="modal-backdrop" id="approve-modal" hidden>
+  <div class="modal">
+    <div class="modal-header">
+      <h3 id="approve-title">Approve Publication</h3>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('approve-modal')">&times;</button>
+    </div>
+    <form onsubmit="submitApprove(event)" class="modal-body stack-md">
+      <input type="hidden" id="approve-record-id" />
+      <p class="muted text-sm">Confirm manual publication details or trigger immediate automated publication if using Official API/Mock provider.</p>
+      <label class="field">
+        <span>Destination Post URL (optional)</span>
+        <input type="url" id="approve-url" placeholder="https://www.instagram.com/reel/..." />
+      </label>
+      <label class="field">
+        <span>Destination Post ID (optional)</span>
+        <input type="text" id="approve-post-id" placeholder="179..." />
+      </label>
+      {% if stats.publishing_provider != 'manual' %}
+      <label class="checkbox-field">
+        <input type="checkbox" id="approve-publish-now" />
+        <span>Publish immediately via {{ stats.publishing_provider }}</span>
+      </label>
+      {% endif %}
+      <div class="row-end gap-sm">
+        <button type="button" class="btn btn-ghost" onclick="closeModal('approve-modal')">Cancel</button>
+        <button type="submit" class="btn btn-primary">Confirm Approval</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Reconcile Uncertain Publication Modal -->
+<div class="modal-backdrop" id="reconcile-modal" hidden>
+  <div class="modal">
+    <div class="modal-header">
+      <h3 id="reconcile-title">Reconcile Uncertain Publication</h3>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('reconcile-modal')">&times;</button>
+    </div>
+    <form onsubmit="submitReconcile(event)" class="modal-body stack-md">
+      <input type="hidden" id="reconcile-record-id" />
+      <p class="muted text-sm">Check your destination Instagram profile first to avoid publishing a duplicate.</p>
+      <label class="field">
+        <span>Resolution</span>
+        <select id="reconcile-resolution">
+          <option value="mark_published">Already Published on Destination (Mark Published)</option>
+          <option value="requeue">Not Published — Safe to Requeue</option>
+          <option value="skip">Skip This Video</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Destination Post URL (if already published)</span>
+        <input type="url" id="reconcile-url" placeholder="https://www.instagram.com/reel/..." />
+      </label>
+      <label class="field">
+        <span>Note</span>
+        <input type="text" id="reconcile-note" placeholder="Verified manually on Instagram" />
+      </label>
+      <div class="row-end gap-sm">
+        <button type="button" class="btn btn-ghost" onclick="closeModal('reconcile-modal')">Cancel</button>
+        <button type="submit" class="btn btn-warning">Save Reconciliation</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Import Content Modal -->
+<div class="modal-backdrop" id="import-modal" hidden>
+  <div class="modal">
+    <div class="modal-header">
+      <h3>Import Source Content</h3>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('import-modal')">&times;</button>
+    </div>
+    <div class="modal-body stack-md">
+      <form onsubmit="submitUploadImport(event)" class="stack-sm">
+        <h4>Method A: Upload Instagram Export ZIP</h4>
+        <label class="field">
+          <span>Source Account Handle</span>
+          <input type="text" id="upload-source-account" value="{{ source_username }}" placeholder="old_instagram_handle" />
+        </label>
+        <label class="field">
+          <span>Export Archive (.zip)</span>
+          <input type="file" id="upload-zip-file" accept=".zip" required />
+        </label>
+        <button type="submit" class="btn btn-primary btn-sm">Upload &amp; Import ZIP</button>
+      </form>
+
+      <hr class="divider" />
+
+      <form onsubmit="submitPathImport(event)" class="stack-sm">
+        <h4>Import from Server /data/imports or Instaloader</h4>
+        <label class="field">
+          <span>Method</span>
+          <select id="import-method">
+            <option value="export">Instagram Export (Server Path in /data/imports)</option>
+            {% if instaloader_enabled %}
+            <option value="instaloader">Instaloader (Authorized Public Profile)</option>
+            {% endif %}
+          </select>
+        </label>
+        <label class="field">
+          <span>Source Account Handle</span>
+          <input type="text" id="import-source-account" value="{{ source_username }}" placeholder="old_instagram_handle" />
+        </label>
+        <label class="field">
+          <span>File or Folder inside /data/imports (optional — defaults to latest)</span>
+          <input type="text" id="import-source-path" list="imports-list" placeholder="instagram-export.zip" />
+          <datalist id="imports-list">
+            {% for name in available_imports %}
+            <option value="{{ name }}"></option>
+            {% endfor %}
+          </datalist>
+        </label>
+        <button type="submit" class="btn btn-secondary btn-sm">Run Server Import</button>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Schedule & Order Configuration Modal -->
+<div class="modal-backdrop" id="schedule-modal" hidden>
+  <div class="modal">
+    <div class="modal-header">
+      <h3>Schedule &amp; Queue Configuration</h3>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('schedule-modal')">&times;</button>
+    </div>
+    <form onsubmit="submitSchedule(event)" class="modal-body stack-md">
+      <label class="field">
+        <span>Publishing Interval (hours)</span>
+        <input type="number" id="sched-interval" min="1" max="720" value="{{ stats.publishing_interval_hours }}" required />
+        <small class="muted">Common values: 12 (twice daily) or 24 (once daily).</small>
+      </label>
+      <label class="field">
+        <span>Preferred Publish Time (HH:MM)</span>
+        <input type="time" id="sched-time" value="{{ stats.preferred_publish_time }}" required />
+      </label>
+      <label class="field">
+        <span>Timezone (IANA)</span>
+        <input type="text" id="sched-tz" value="{{ stats.timezone }}" required />
+      </label>
+      <label class="field">
+        <span>Migration Ordering</span>
+        <select id="sched-ordering">
+          <option value="oldest_first" {% if stats.migration_ordering == 'oldest_first' %}selected{% endif %}>Oldest First</option>
+          <option value="newest_first" {% if stats.migration_ordering == 'newest_first' %}selected{% endif %}>Newest First</option>
+          <option value="manual" {% if stats.migration_ordering == 'manual' %}selected{% endif %}>Manual Order</option>
+        </select>
+      </label>
+      <label class="checkbox-field">
+        <input type="checkbox" id="sched-auto-publish" {% if stats.auto_publish_enabled %}checked{% endif %} />
+        <span>Enable Automatic Publishing (keep unchecked for manual approval / staging)</span>
+      </label>
+      <div class="row-end gap-sm">
+        <button type="button" class="btn btn-ghost" onclick="closeModal('schedule-modal')">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Settings</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,45 @@
+{
+  "name": "03 - Dry-Run Validation (No Publishing)",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Douala"
+  },
+  "nodes": [
+    {
+      "id": "manual-trigger",
+      "name": "Manual Dry-Run Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "parameters": {}
+    },
+    {
+      "id": "dry-run-request",
+      "name": "Validate Next Video (Dry Run)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [520, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "http://worker:8000/api/migration/dry-run",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_WORKER_API_CREDENTIAL_ID",
+          "name": "Worker Internal API Auth"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Manual Dry-Run Trigger": {
+      "main": [[{ "node": "Validate Next Video (Dry Run)", "type": "main", "index": 0 }]]
+    }
+  }
+}

@@ -1,0 +1,95 @@
+{
+  "name": "06 - Worker Health Monitoring",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Douala"
+  },
+  "nodes": [
+    {
+      "id": "health-schedule",
+      "name": "Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 300],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "health-request",
+      "name": "Check Worker /health",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 300],
+      "continueOnFail": true,
+      "parameters": {
+        "method": "GET",
+        "url": "http://worker:8000/health",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "if-unhealthy",
+      "name": "Is Worker Unhealthy or Low Disk?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [720, 300],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "c-status",
+              "leftValue": "={{ $json.status || 'unreachable' }}",
+              "rightValue": "ok",
+              "operator": { "type": "string", "operation": "notEquals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "telegram-health-alert",
+      "name": "Alert Worker Unavailable / Degraded",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [980, 220],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=Instagram Migration — Worker Health Alert\n\nStatus: {{ $json.status || 'UNREACHABLE' }}\nDB OK: {{ $json.database_ok }}\nDisk OK: {{ $json.disk_ok }} (Free: {{ $json.free_disk_mb || 'unknown' }} MB)\nFFmpeg OK: {{ $json.ffmpeg_ok }}\nError: {{ $json.error ? $json.error.message : 'None' }}"
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram Migration Bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes": {
+      "main": [[{ "node": "Check Worker /health", "type": "main", "index": 0 }]]
+    },
+    "Check Worker /health": {
+      "main": [[{ "node": "Is Worker Unhealthy or Low Disk?", "type": "main", "index": 0 }]]
+    },
+    "Is Worker Unhealthy or Low Disk?": {
+      "main": [
+        [{ "node": "Alert Worker Unavailable / Degraded", "type": "main", "index": 0 }],
+        []
+      ]
+    }
+  }
+}
