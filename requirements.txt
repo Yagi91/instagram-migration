@@ -17,5 +17,8 @@ pydantic-settings==2.16.4
 httpx==0.29.0
 aiofiles==25.1.0
 
+# Security & Encryption at Rest
+cryptography==51.0.1
+
 # Optional Authorized Public Content Acquisition
 instaloader==4.16.2

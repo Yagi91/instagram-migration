@@ -8,6 +8,9 @@
       localStorage.setItem('ig-migration-theme', next);
     });
   }
+  if (document.getElementById('dest-provider')) {
+    toggleProviderFields();
+  }
 })();
 
 function showToast(message, type = 'info') {
@@ -17,7 +20,7 @@ function showToast(message, type = 'info') {
   el.className = `toast ${type}`;
   el.textContent = message;
   container.appendChild(el);
-  setTimeout(() => el.remove(), 4500);
+  setTimeout(() => el.remove(), 4800);
 }
 
 function getCsrfToken() {
@@ -67,11 +70,35 @@ function closeModal(id) {
   }
 }
 
+/* --- Queue & Media Controls --- */
+
 function openPreview(id, shortcode) {
-  document.getElementById('preview-title').textContent = `Preview: ${shortcode} (#${id})`;
+  const titleEl = document.getElementById('preview-title');
+  if (titleEl) titleEl.textContent = `Preview: ${shortcode} (#${id})`;
   const vid = document.getElementById('preview-video');
-  vid.src = `/api/media/${id}`;
+  if (vid) vid.src = `/api/media/${id}`;
   openModal('preview-modal');
+}
+
+async function copyCaptionText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text || '');
+      showToast('Caption copied to clipboard.', 'success');
+      return;
+    }
+  } catch (_) {
+    // Fallback below
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text || '';
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand('copy');
+  ta.remove();
+  showToast('Caption copied to clipboard.', 'success');
 }
 
 function openCaptionModal(id, caption) {
@@ -188,6 +215,8 @@ async function updateOrder(id, value) {
   }
 }
 
+/* --- Migration Engine Controls --- */
+
 async function openPauseModal() {
   const reason = prompt('Reason for pausing migration:', 'Paused manually by administrator');
   if (reason === null) return;
@@ -205,9 +234,9 @@ async function openPauseModal() {
 
 async function resumeMigration() {
   try {
-    await apiCall('/api/migration/resume', { method: 'POST' });
-    showToast('Migration resumed.', 'success');
-    setTimeout(() => location.reload(), 400);
+    await apiCall('/api/migration/resume', { method: 'POST', body: JSON.stringify({ skip_auth_check: false }) });
+    showToast('Migration verified and resumed.', 'success');
+    setTimeout(() => location.reload(), 450);
   } catch (err) {
     showToast(err.message, 'error');
   }
@@ -238,11 +267,187 @@ async function runDryRun() {
   }
 }
 
+/* --- Source Account & Content Discovery --- */
+
+async function saveSourceAccount(e) {
+  e.preventDefault();
+  const source_input = document.getElementById('source-input').value.trim();
+  const provider = document.getElementById('source-provider').value;
+  try {
+    await apiCall('/api/accounts/source', {
+      method: 'PUT',
+      body: JSON.stringify({ source_input, provider }),
+    });
+    showToast('Source account saved.', 'success');
+    setTimeout(() => location.reload(), 450);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function testSourceAccount() {
+  try {
+    showToast('Checking source accessibility...', 'info');
+    const res = await apiCall('/api/accounts/source/test', { method: 'POST' });
+    showToast(res.message, res.connected ? 'success' : 'error');
+    setTimeout(() => location.reload(), 650);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function discoverSourceContent() {
+  const inputEl = document.getElementById('source-input');
+  const dlEl = document.getElementById('discover-download-now');
+  const source_input = inputEl ? inputEl.value.trim() || null : null;
+  const download_media = dlEl ? dlEl.checked : false;
+  try {
+    showToast('Discovering authorized videos from source account...', 'info');
+    const res = await apiCall('/api/accounts/source/discover', {
+      method: 'POST',
+      body: JSON.stringify({ source_input, download_media }),
+    });
+    showToast(`Discovered ${res.discovered} videos (${res.added} new, ${res.duplicates_skipped} existing).`, 'success');
+    setTimeout(() => location.reload(), 700);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+/* --- Destination Account & Providers --- */
+
+function toggleProviderFields() {
+  const select = document.getElementById('dest-provider');
+  if (!select) return;
+  const selected = select.value;
+  document.querySelectorAll('[data-provider-group]').forEach((el) => {
+    el.hidden = el.getAttribute('data-provider-group') !== selected;
+  });
+}
+
+async function connectDestinationAccount(e) {
+  e.preventDefault();
+  const provider = document.getElementById('dest-provider').value;
+  const usernameEl = document.getElementById('dest-username');
+  const testEl = document.getElementById('dest-test-after-save');
+  const payload = {
+    provider,
+    username: usernameEl ? usernameEl.value.trim() : '',
+    test_after_save: testEl ? testEl.checked : true,
+  };
+  if (provider === 'upload_post') {
+    const profile = document.getElementById('up-profile')?.value.trim();
+    const apiKey = document.getElementById('up-api-key')?.value.trim();
+    if (profile) payload.profile_username = profile;
+    if (apiKey) payload.api_key = apiKey;
+  } else if (provider === 'official_api') {
+    const acctId = document.getElementById('ig-account-id')?.value.trim();
+    const token = document.getElementById('ig-access-token')?.value.trim();
+    if (acctId) payload.account_identifier = acctId;
+    if (token) payload.access_token = token;
+  } else if (provider === 'webhook') {
+    const whUrl = document.getElementById('wh-url')?.value.trim();
+    const whStatus = document.getElementById('wh-status-url')?.value.trim();
+    const whSecret = document.getElementById('wh-secret')?.value.trim();
+    const whIdemp = document.getElementById('wh-idempotent')?.checked;
+    if (whUrl) payload.webhook_url = whUrl;
+    if (whStatus !== undefined && whStatus !== '') payload.webhook_status_url = whStatus;
+    if (whSecret) payload.webhook_secret = whSecret;
+    payload.webhook_idempotent = Boolean(whIdemp);
+  }
+  try {
+    showToast('Saving encrypted credentials...', 'info');
+    const res = await apiCall('/api/accounts/destination', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+    showToast(res.message, res.connected ? 'success' : 'error');
+    setTimeout(() => location.reload(), 650);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function saveWizardDestinationMeta(e) {
+  e.preventDefault();
+  const provider = document.getElementById('wiz-dest-provider-current').value || 'manual';
+  const username = document.getElementById('wiz-dest-username').value.trim();
+  const account_identifier = document.getElementById('wiz-dest-id').value.trim();
+  try {
+    await apiCall('/api/accounts/destination', {
+      method: 'PUT',
+      body: JSON.stringify({ provider, username, account_identifier, test_after_save: false }),
+    });
+    showToast('Destination account saved.', 'success');
+    setTimeout(() => location.reload(), 450);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function testDestinationConnection() {
+  try {
+    showToast('Testing destination connection...', 'info');
+    const res = await apiCall('/api/accounts/destination/test', { method: 'POST' });
+    showToast(res.message, res.connected ? 'success' : 'error');
+    setTimeout(() => location.reload(), 650);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function triggerReconnectUrl() {
+  try {
+    const res = await apiCall('/api/accounts/destination/reconnect-url', { method: 'POST' });
+    if (res.supported && res.reconnect_url) {
+      const box = document.getElementById('reconnect-link-box');
+      const anchor = document.getElementById('reconnect-link-anchor');
+      if (box && anchor) {
+        anchor.href = res.reconnect_url;
+        box.hidden = false;
+      }
+      showToast('Mobile OAuth reconnect link generated.', 'success');
+    } else {
+      showToast(res.message || 'Provider does not supply a mobile OAuth link.', 'info');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function disconnectDestination() {
+  if (!confirm('Disconnect destination account, wipe stored credentials, and disable automatic publishing?')) return;
+  try {
+    await apiCall('/api/accounts/destination/disconnect', { method: 'POST' });
+    showToast('Destination credentials wiped and auto-publishing disabled.', 'success');
+    setTimeout(() => location.reload(), 500);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+/* --- Action Required Center --- */
+
+async function resolveIssue(issueId, newStatus) {
+  try {
+    await apiCall(`/api/issues/${issueId}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ status: newStatus || 'RESOLVED' }),
+    });
+    showToast('Issue marked resolved.', 'success');
+    setTimeout(() => location.reload(), 400);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+/* --- Import, Schedule, Proxy, Telegram, Maintenance & Setup Wizard --- */
+
 async function submitUploadImport(e) {
   e.preventDefault();
   const fileInput = document.getElementById('upload-zip-file');
-  const sourceAccount = document.getElementById('upload-source-account').value.trim();
-  if (!fileInput.files.length) return;
+  const sourceAccount = document.getElementById('upload-source-account')?.value.trim() || '';
+  if (!fileInput || !fileInput.files.length) return;
   const fd = new FormData();
   fd.append('file', fileInput.files[0]);
   if (sourceAccount) fd.append('source_account', sourceAccount);
@@ -276,14 +481,20 @@ async function submitPathImport(e) {
   }
 }
 
+function setSchedulePreset(hours) {
+  const el = document.getElementById('sched-interval');
+  if (el) el.value = String(hours);
+}
+
 async function submitSchedule(e) {
   e.preventDefault();
+  const autoEl = document.getElementById('sched-auto-publish');
   const payload = {
     publishing_interval_hours: parseInt(document.getElementById('sched-interval').value, 10),
     preferred_publish_time: document.getElementById('sched-time').value,
     timezone: document.getElementById('sched-tz').value.trim(),
     migration_ordering: document.getElementById('sched-ordering').value,
-    auto_publish_enabled: document.getElementById('sched-auto-publish').checked,
+    auto_publish_enabled: autoEl ? autoEl.checked : false,
   };
   try {
     await apiCall('/api/settings/schedule', {
@@ -291,8 +502,112 @@ async function submitSchedule(e) {
       body: JSON.stringify(payload),
     });
     showToast('Schedule and ordering updated.', 'success');
-    closeModal('schedule-modal');
     setTimeout(() => location.reload(), 500);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function saveProxySettings(e) {
+  e.preventDefault();
+  const enabled = document.getElementById('proxy-enabled').checked;
+  const proxy_url = document.getElementById('proxy-url').value.trim() || null;
+  const timeout_seconds = parseFloat(document.getElementById('proxy-timeout').value) || 30;
+  try {
+    await apiCall('/api/settings/proxy', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled, proxy_url, timeout_seconds }),
+    });
+    showToast('Outbound proxy settings saved.', 'success');
+    setTimeout(() => location.reload(), 500);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function clearProxyUrl() {
+  if (!confirm('Clear stored proxy URL and disable proxy routing?')) return;
+  try {
+    await apiCall('/api/settings/proxy', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled: false, clear_proxy_url: true, timeout_seconds: 30 }),
+    });
+    showToast('Proxy configuration cleared.', 'success');
+    setTimeout(() => location.reload(), 450);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function testProxyConnection() {
+  try {
+    showToast('Testing outbound proxy...', 'info');
+    const res = await apiCall('/api/settings/proxy/test', { method: 'POST' });
+    showToast(res.message, res.ok ? 'success' : 'error');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function saveTelegramSettings(e) {
+  e.preventDefault();
+  const bot_token = document.getElementById('tg-bot-token').value.trim() || null;
+  const chat_id = document.getElementById('tg-chat-id').value.trim();
+  const authorized_admin_ids = document.getElementById('tg-admin-ids').value.trim();
+  try {
+    await apiCall('/api/settings/telegram', {
+      method: 'PUT',
+      body: JSON.stringify({ bot_token, chat_id, authorized_admin_ids }),
+    });
+    showToast('Telegram settings saved.', 'success');
+    setTimeout(() => location.reload(), 450);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function clearTelegramToken() {
+  try {
+    await apiCall('/api/settings/telegram', {
+      method: 'PUT',
+      body: JSON.stringify({ clear_bot_token: true }),
+    });
+    showToast('Stored Telegram bot token cleared.', 'success');
+    setTimeout(() => location.reload(), 450);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function testTelegram() {
+  try {
+    const res = await apiCall('/api/settings/telegram/test', { method: 'POST' });
+    showToast(res.message, res.sent ? 'success' : 'error');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function persistWizardStep(step) {
+  try {
+    await apiCall('/api/setup', {
+      method: 'PATCH',
+      body: JSON.stringify({ step }),
+    });
+  } catch (_) {
+    // Navigation still proceeds
+  }
+}
+
+async function completeSetupWizard() {
+  const enableAuto = Boolean(document.getElementById('wizard-enable-auto')?.checked);
+  try {
+    await apiCall('/api/setup', {
+      method: 'PATCH',
+      body: JSON.stringify({ step: 9, completed: true, enable_auto_publish: enableAuto }),
+    });
+    showToast('Setup completed! Redirecting to Overview...', 'success');
+    setTimeout(() => { window.location.href = '/'; }, 600);
   } catch (err) {
     showToast(err.message, 'error');
   }
@@ -313,6 +628,15 @@ async function triggerCleanup() {
     const res = await apiCall('/api/maintenance/cleanup', { method: 'POST' });
     showToast(`Cleanup complete: ${res.media_files_removed} media file(s) removed.`, 'success');
     setTimeout(() => location.reload(), 500);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function triggerDailyReport() {
+  try {
+    const res = await apiCall('/api/reports/daily', { method: 'POST' });
+    showToast(res.sent ? 'Daily summary sent to Telegram.' : 'Telegram not configured or failed.', res.sent ? 'success' : 'error');
   } catch (err) {
     showToast(err.message, 'error');
   }

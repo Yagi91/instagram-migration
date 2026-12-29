@@ -39,24 +39,33 @@ jobs:
       - name: Verify Python bytecode compilation
         run: python -m compileall -q app tests migrations
 
-      - name: Verify Alembic SQLite migration from clean state
+      - name: Verify Alembic SQLite migration (fresh + 0001 -> head upgrade)
         run: |
-          APP_ENV=testing DATA_DIR=/tmp/ci_alembic_data alembic upgrade head
-          rm -rf /tmp/ci_alembic_data
+          APP_ENV=testing DATA_DIR=/tmp/ci_alembic_fresh alembic upgrade head
+          APP_ENV=testing DATA_DIR=/tmp/ci_alembic_upgrade alembic upgrade 0001_initial
+          APP_ENV=testing DATA_DIR=/tmp/ci_alembic_upgrade alembic upgrade head
+          rm -rf /tmp/ci_alembic_fresh /tmp/ci_alembic_upgrade
 
-      - name: Validate all n8n workflow JSON files
+      - name: Validate all n8n workflow JSON files & bootstrap scripts
         run: |
+          sh -n scripts/bootstrap_n8n_workflows.sh
+          sh -n scripts/n8n_entrypoint.sh
           python - <<'PY'
           import glob, json
           files = sorted(glob.glob("n8n/workflows/*.json"))
           assert len(files) == 8, f"Expected 8 workflows, found {len(files)}"
+          seen_ids = set()
           for path in files:
               data = json.load(open(path, encoding="utf-8"))
+              wf_id = data.get("id")
+              assert isinstance(wf_id, str) and len(wf_id) >= 8, f"{path} missing deterministic workflow id"
+              assert wf_id not in seen_ids, f"Duplicate workflow id {wf_id}"
+              seen_ids.add(wf_id)
               assert data.get("active") is False, f"{path} must ship inactive by default"
               assert "nodes" in data and "connections" in data, f"Invalid workflow structure in {path}"
               raw = open(path, encoding="utf-8").read()
               assert "executeCommand" not in raw, f"{path} must not use Execute Command"
-          print(f"Validated {len(files)} secret-free n8n workflows.")
+          print(f"Validated {len(files)} secret-free n8n workflows with deterministic IDs.")
           PY
 
       - name: Validate Docker Compose configuration

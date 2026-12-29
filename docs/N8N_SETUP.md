@@ -1,58 +1,50 @@
-# n8n Workflow Setup & Credential Guide
+# n8n Workflow Initialization & Credential Setup Guide
 
-All 8 ready-to-import workflow JSON files live in [`n8n/workflows/`](../n8n/workflows/). None of them embed secrets or passwords. All workflows ship with `"active": false` so nothing executes automatically until you verify credentials and run a Dry Run.
+All 8 bundled workflow JSON files live in [`n8n/workflows/`](../n8n/workflows/) with stable deterministic IDs (`IgMigWf01Sched01` through `IgMigWf08Compl08`). None embed secrets or credentials, and all ship `"active": false`.
 
-## 1. Create Required n8n Credentials
+## 1. Automatic Idempotent Workflow Bootstrap (Zero Manual 8-File Import)
 
-Open n8n (`http://localhost:5678` via SSH tunnel or your Coolify HTTPS URL) and complete initial owner setup, then go to **Credentials → Add Credential**:
+When deployed via `docker-compose.yml` (local Docker Compose or Coolify), the `n8n` container runs [`scripts/n8n_entrypoint.sh`](../scripts/n8n_entrypoint.sh) → [`scripts/bootstrap_n8n_workflows.sh`](../scripts/bootstrap_n8n_workflows.sh) before starting n8n:
 
-### A. Worker Internal API Auth (`Header Auth`)
-- **Credential Type:** `Header Auth` (`httpHeaderAuth`)
-- **Credential Name:** `Worker Internal API Auth`
-- **Name (Header):** `X-API-Token`
-- **Value:** Your exact `INTERNAL_API_TOKEN` value from `.env` / Coolify.
+- **First startup:** Automatically imports all 8 workflows in a single batched CLI pass (`n8n import:workflow --separate --activeState=false`). Every workflow starts **inactive** so nothing publishes before you finish setup.
+- **Subsequent restarts / Coolify redeployments:** Exports existing workflow IDs and names first, skips any workflow that already exists, creates **zero duplicates**, and **never overwrites** your edits.
+- **Opt-out:** Set `N8N_AUTO_BOOTSTRAP_WORKFLOWS=false` in `.env` / Coolify to disable startup initialization.
+- **Explicit Reset (only when approved):** Run manually inside the container:
+  ```bash
+  docker exec -it instagram-migration-n8n sh /opt/bootstrap_n8n_workflows.sh --workflows-dir /opt/workflows --force
+  ```
 
-### B. Telegram Migration Bot (`Telegram API`)
-- **Credential Type:** `Telegram API` (`telegramApi`)
-- **Credential Name:** `Telegram Migration Bot`
-- **Access Token:** Your `TELEGRAM_BOT_TOKEN` from `@BotFather`.
+## 2. Minimal Manual Post-Deploy Steps (2 Credentials Only)
 
-*(For workflows `05`, `06`, and `08` that send Telegram messages directly from n8n, also make sure `TELEGRAM_CHAT_ID` is passed to the `n8n` container environment or replace `={{ $env.TELEGRAM_CHAT_ID }}` in the Telegram node with your numeric chat ID.)*
+Because n8n credentials are encrypted per instance using `N8N_ENCRYPTION_KEY` and must never be committed to Git, you only need to create **2 credentials** once in the n8n UI:
 
-## 2. Import the 8 Workflows
+1. **Worker Internal API Auth (`Header Auth`):**
+   - **Credential Type:** `Header Auth`
+   - **Name:** `Worker Internal API Auth`
+   - **Header Name:** `X-API-Token`
+   - **Header Value:** Your exact `INTERNAL_API_TOKEN` from Coolify / `.env`
+2. **Telegram Migration Bot (`Telegram API`):** *(optional — needed for n8n workflows `05`, `06`, `08`)*
+   - **Credential Type:** `Telegram API`
+   - **Name:** `Telegram Migration Bot`
+   - **Access Token:** Your `TELEGRAM_BOT_TOKEN` from `@BotFather`
 
-In n8n, click **Workflows → Add Workflow → ⋯ → Import from File** for each file in `n8n/workflows/`:
+Then open each imported workflow in n8n and select the newly created credential on its HTTP Request / Telegram nodes (and set Workflow Settings → Error Workflow → `05 - Failed Execution Notification` on workflows `01`, `04`, `06`, `07`, `08`).
 
-| File | Purpose | Default Trigger |
-| --- | --- | --- |
-| `01_scheduled_migration.json` | Checks live Dashboard schedule (`/api/schedule/due`) and runs 1 video with async polling when due | 15-minute heartbeat (governed live by Dashboard interval, publish time, & timezone) |
-| `02_manual_migration.json` | On-demand Run Next Migration with async polling | Manual Trigger |
-| `03_dry_run_validation.json` | Validates next video with FFprobe **without** publishing | Manual Trigger |
-| `04_daily_migration_report.json` | Sends daily progress + disk space summary to Telegram | Daily 20:00 `Africa/Douala` |
-| `05_failed_execution_notification.json` | Error Workflow alerting Telegram on any failed n8n run | Error Trigger |
-| `06_worker_health_monitoring.json` | Polls `http://worker:8000/health` and alerts on outage/low disk | Every 15 minutes |
-| `07_database_backup.json` | Runs verified SQLite online backup + 7-day media retention cleanup | Daily 03:00 `Africa/Douala` |
-| `08_migration_completion_notification.json` | Checks `/api/statistics` and sends completion notice when queue hits 0 | Daily 21:00 `Africa/Douala` |
+## 3. Bundled Workflows
 
-## 3. Bind Credentials & Error Workflow
+| ID | File | Purpose | Default State |
+| --- | --- | --- | --- |
+| `IgMigWf01Sched01` | `01_scheduled_migration.json` | 15-min heartbeat checking live Dashboard schedule (`GET /api/schedule/due`), triggering async `POST /api/migrations/next` when due | Inactive |
+| `IgMigWf02Manul02` | `02_manual_migration.json` | Manual one-off Run Next Migration with async job polling | Inactive |
+| `IgMigWf03Dryrn03` | `03_dry_run_validation.json` | Dry-Run validation (FFprobe check without publishing) | Inactive |
+| `IgMigWf04Daily04` | `04_daily_migration_report.json` | Daily 20:00 `Africa/Douala` Telegram progress & disk summary | Inactive |
+| `IgMigWf05Error05` | `05_failed_execution_notification.json` | Error Trigger alerting Telegram on any failed workflow run | Inactive |
+| `IgMigWf06HlthM06` | `06_worker_health_monitoring.json` | 15-min health probe (`GET http://worker:8000/health`) | Inactive |
+| `IgMigWf07Bckup07` | `07_database_backup.json` | Daily 03:00 SQLite verified backup + 7-day media retention cleanup | Inactive |
+| `IgMigWf08Compl08` | `08_migration_completion_notification.json` | Daily check notifying Telegram once remaining videos hit 0 | Inactive |
 
-After importing each workflow:
-1. Open every HTTP Request node and select **Worker Internal API Auth**.
-2. Open every Telegram node (in workflows `05`, `06`, `08`) and select **Telegram Migration Bot**.
-3. Open **Workflow Settings** on workflows `01`, `04`, `06`, `07`, and `08` and set **Error Workflow** → `05 - Failed Execution Notification`.
-4. Confirm **Timezone** is set to `Africa/Douala` (or your preferred IANA timezone).
+## 4. Safe Activation Order
 
-## 4. Customizing Publishing Schedule (Live via Dashboard)
-
-Because `01_scheduled_migration.json` checks `GET http://worker:8000/api/schedule/due` every 15 minutes, **all schedule changes made in the Dashboard take effect automatically without editing n8n**:
-
-- **Every 24 hours (default):** Dashboard → **Schedule & Order** → Interval `24`, Preferred Publish Time `10:00`, Timezone `Africa/Douala`.
-- **Every 12 hours:** Change Interval to `12` in the Dashboard (publishes at e.g. `10:00` and `22:00` in your chosen timezone).
-- **Custom interval / publish time / timezone:** Update directly in the Dashboard; `/api/schedule/due` immediately recalculates the next slot and only returns `is_due: true` when the window arrives and the worker is idle & unpaused.
-
-## 5. Safe Activation Order
-
-1. Run `03 - Dry-Run Validation` manually and verify `outcome: "dry_run_ok"`.
+1. Complete the Dashboard **Setup Wizard (`/setup`)** and run the **[Live Single-Video Acceptance Test](LIVE_ACCEPTANCE_TEST.md)**.
 2. Activate monitoring & backup workflows first: `05`, `06`, `07`, `04`, `08`.
-3. Test `02 - Manual Run Next Migration` once (`PUBLISHING_PROVIDER=manual` or `mock` first).
-4. Only after verifying everything end-to-end, set `AUTO_PUBLISH_ENABLED=true` (when using `official_api`) and activate `01 - Scheduled Instagram Migration`.
+3. Only after verifying your first live video on Instagram and enabling automatic publishing in Dashboard → **Schedule**, activate **`01 - Scheduled Instagram Migration`**.

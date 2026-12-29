@@ -1,0 +1,143 @@
+{% extends "layout.html" %}
+{% block title %}Action Required — Instagram Content Migration{% endblock %}
+
+{% block content %}
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <div>
+        <h2 class="section-title">Action Required ({{ open_count }} Open)</h2>
+        <div class="text-xs muted">Manage authentication renewals, Instagram verification prompts, uncertain publications, and storage alerts from your phone.</div>
+      </div>
+      <div class="btn-group wrap">
+        <a href="/action-required?show=open" class="btn btn-sm {% if show != 'all' %}btn-primary{% else %}btn-secondary{% endif %}">Open Only</a>
+        <a href="/action-required?show=all" class="btn btn-sm {% if show == 'all' %}btn-primary{% else %}btn-secondary{% endif %}">All History</a>
+        {% if stats.is_paused %}
+        <button type="button" class="btn btn-primary btn-sm" onclick="resumeMigration()">Verify &amp; Resume</button>
+        {% endif %}
+      </div>
+    </div>
+
+    {% if stats.is_paused %}
+    <div class="alert alert-warning">
+      <div>
+        <strong>Automation Currently Paused</strong>
+        <div class="text-sm">{{ stats.pause_reason or 'Paused until administrator resolves open issues.' }}</div>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" onclick="resumeMigration()">Resume After Resolving</button>
+    </div>
+    {% endif %}
+
+    {% if issues %}
+    <div class="stack-md">
+      {% for issue in issues %}
+      <article class="issue-card issue-{{ issue.status|lower }}">
+        <div class="row-between wrap gap-sm">
+          <div class="row-inline wrap gap-sm">
+            <span class="badge {% if issue.status == 'OPEN' %}badge-failed{% else %}badge-published{% endif %}">{{ issue.status }}</span>
+            <span class="badge badge-needs_review">{{ issue.category }}</span>
+            <strong>{{ issue.summary }}</strong>
+          </div>
+          <span class="text-xs muted">{{ issue.created_at.strftime('%Y-%m-%d %H:%M UTC') }}</span>
+        </div>
+
+        <div class="text-xs muted">
+          Affected Account: <strong>{{ issue.affected_account or 'system' }}</strong>
+          {% if issue.migration_id %}
+          · Migration: <a href="/queue?search={{ issue.migration_id }}">#{{ issue.migration_id }}</a>
+          {% endif %}
+        </div>
+
+        <p class="text-sm" style="margin: 0.25rem 0;">{{ issue.detail }}</p>
+
+        <div class="resolution-box">
+          <span class="text-xs font-medium">Recommended Resolution</span>
+          <div class="text-sm">{{ issue.recommended_resolution }}</div>
+        </div>
+
+        {% if issue.status == 'OPEN' %}
+        <div class="btn-group wrap">
+          {% if 'reconnect_account' in issue.action_options %}
+          <a href="/accounts" class="btn btn-primary btn-sm">Open Accounts / Reconnect</a>
+          {% endif %}
+          {% if 'test_destination' in issue.action_options %}
+          <button type="button" class="btn btn-secondary btn-sm" onclick="testDestinationConnection()">Test Connection</button>
+          {% endif %}
+          {% if 'test_source' in issue.action_options %}
+          <button type="button" class="btn btn-secondary btn-sm" onclick="testSourceAccount()">Test Source</button>
+          {% endif %}
+          {% if 'import_export' in issue.action_options %}
+          <a href="/accounts" class="btn btn-secondary btn-sm">Upload Export ZIP</a>
+          {% endif %}
+          {% if ('reconcile_published' in issue.action_options or 'reconcile_requeue' in issue.action_options or 'reconcile_migration' in issue.action_options) and issue.migration_id %}
+          <button type="button" class="btn btn-warning btn-sm" onclick="openReconcileModal({{ issue.migration_id }}, '#{{ issue.migration_id }}')">Reconcile Video</button>
+          {% endif %}
+          {% if ('retry' in issue.action_options or 'retry_migration' in issue.action_options) and issue.migration_id %}
+          <button type="button" class="btn btn-secondary btn-sm" onclick="retryRecord({{ issue.migration_id }})">Retry Video</button>
+          {% endif %}
+          {% if ('skip' in issue.action_options or 'skip_migration' in issue.action_options) and issue.migration_id %}
+          <button type="button" class="btn btn-ghost btn-sm" onclick="skipRecord({{ issue.migration_id }})">Skip Video</button>
+          {% endif %}
+          {% if 'run_cleanup' in issue.action_options %}
+          <button type="button" class="btn btn-secondary btn-sm" onclick="triggerCleanup()">Run Cleanup</button>
+          {% endif %}
+          {% if 'test_proxy' in issue.action_options %}
+          <button type="button" class="btn btn-secondary btn-sm" onclick="testProxyConnection()">Test Proxy</button>
+          {% endif %}
+          {% if 'open_settings' in issue.action_options %}
+          <a href="/settings" class="btn btn-secondary btn-sm">Open Settings</a>
+          {% endif %}
+          {% if 'resume' in issue.action_options and stats.is_paused %}
+          <button type="button" class="btn btn-primary btn-sm" onclick="resumeMigration()">Resume</button>
+          {% endif %}
+          <button type="button" class="btn btn-ghost btn-sm" onclick="resolveIssue({{ issue.id }}, 'RESOLVED')">Mark Resolved</button>
+        </div>
+        {% else %}
+        <div class="text-xs muted">
+          Resolved {% if issue.resolved_at %}on {{ issue.resolved_at.strftime('%Y-%m-%d %H:%M UTC') }}{% endif %}
+          {% if issue.resolved_by %}by {{ issue.resolved_by }}{% endif %}
+        </div>
+        {% endif %}
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="empty-state">
+      <strong class="text-success">All Clear — No Action Required</strong>
+      <div class="text-sm muted">Authentication, disk space, and migration records are healthy.</div>
+    </div>
+    {% endif %}
+  </section>
+
+  <!-- Reconcile Modal (inline for mobile 1-tap resolution) -->
+  <div id="reconcile-modal" class="modal-backdrop" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="reconcile-title">Reconcile Uncertain Publication</h3>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('reconcile-modal')">Close</button>
+      </div>
+      <form id="reconcile-form" class="modal-body stack-md" onsubmit="submitReconcile(event)">
+        <input type="hidden" id="reconcile-record-id" />
+        <label class="field">
+          <span>Resolution</span>
+          <select id="reconcile-resolution">
+            <option value="mark_published">Already published on Instagram → Mark PUBLISHED</option>
+            <option value="requeue">NOT on Instagram → Requeue for retry</option>
+            <option value="skip">Skip permanently</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Destination Post URL (if published)</span>
+          <input type="url" id="reconcile-url" placeholder="https://www.instagram.com/reel/..." />
+        </label>
+        <label class="field">
+          <span>Note</span>
+          <input type="text" id="reconcile-note" placeholder="Verified manually from phone" />
+        </label>
+        <div class="row-end gap-sm">
+          <button type="button" class="btn btn-ghost" onclick="closeModal('reconcile-modal')">Cancel</button>
+          <button type="submit" class="btn btn-primary">Apply Reconciliation</button>
+        </div>
+      </form>
+    </div>
+  </div>
+{% endblock %}

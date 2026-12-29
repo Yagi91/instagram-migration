@@ -60,6 +60,7 @@ class StorageService:
             self.settings.media_pending_dir,
             self.settings.media_processed_dir,
             self.settings.media_failed_dir,
+            self.settings.media_thumbnails_dir,
             self.settings.credentials_dir,
             self.settings.logs_dir,
             self.settings.backups_dir,

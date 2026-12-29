@@ -1,4 +1,5 @@
 {
+  "id": "IgMigWf03Dryrn03",
   "name": "03 - Dry-Run Validation (No Publishing)",
   "active": false,
   "settings": {
@@ -11,7 +12,10 @@
       "name": "Manual Dry-Run Trigger",
       "type": "n8n-nodes-base.manualTrigger",
       "typeVersion": 1,
-      "position": [240, 300],
+      "position": [
+        240,
+        300
+      ],
       "parameters": {}
     },
     {
@@ -19,7 +23,10 @@
       "name": "Validate Next Video (Dry Run)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [520, 300],
+      "position": [
+        520,
+        300
+      ],
       "parameters": {
         "method": "POST",
         "url": "http://worker:8000/api/migration/dry-run",
@@ -39,7 +46,15 @@
   ],
   "connections": {
     "Manual Dry-Run Trigger": {
-      "main": [[{ "node": "Validate Next Video (Dry Run)", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Validate Next Video (Dry Run)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   }
 }

@@ -11,8 +11,9 @@ from app.core.config import Settings
 
 _TOKEN_PATTERNS = [
     re.compile(r"(access_token=)([^&\s\"']+)", re.IGNORECASE),
-    re.compile(r"(Bearer\s+)([A-Za-z0-9._~+/=-]+)", re.IGNORECASE),
-    re.compile(r"(OAuth\s+)([A-Za-z0-9._~+/=-]+)", re.IGNORECASE),
+    re.compile(r"(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})", re.IGNORECASE),
+    re.compile(r"(OAuth\s+)([A-Za-z0-9._~+/=-]{16,})", re.IGNORECASE),
+    re.compile(r"(Apikey\s+)([A-Za-z0-9._~+/=-]{8,})", re.IGNORECASE),
     re.compile(r"(bot)([0-9]+:[A-Za-z0-9_-]+)", re.IGNORECASE),
 ]
 

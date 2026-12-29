@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block body %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a href="/" class="brand brand-link">
+      <div class="brand-mark">IG</div>
+      <div>
+        <div class="brand-title">Instagram Content Migration</div>
+        <div class="brand-sub">
+          {% if stats.is_automated_provider %}
+            Automated · {{ stats.publishing_provider }}
+          {% else %}
+            Semi-Automated · {{ stats.publishing_provider }}
+          {% endif %}
+        </div>
+      </div>
+    </a>
+
+    <div class="topbar-actions">
+      <span class="status-pill status-{{ worker_status }}" title="Worker status">
+        <span class="dot"></span>{{ worker_status|upper }}
+      </span>
+      <a href="/setup" class="btn btn-ghost btn-sm {% if active_nav == 'setup' %}btn-active{% endif %}">Setup</a>
+      <button type="button" class="btn btn-ghost btn-sm" id="theme-toggle" aria-label="Toggle light or dark theme">Theme</button>
+      <form method="post" action="/logout" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <button type="submit" class="btn btn-ghost btn-sm">Sign Out</button>
+      </form>
+    </div>
+  </div>
+
+  <nav class="primary-nav" aria-label="Main navigation">
+    <div class="primary-nav-inner">
+      <a href="/" class="nav-tab {% if active_nav == 'overview' %}active{% endif %}">Overview</a>
+      <a href="/accounts" class="nav-tab {% if active_nav == 'accounts' %}active{% endif %}">Accounts</a>
+      <a href="/queue" class="nav-tab {% if active_nav == 'queue' %}active{% endif %}">Migration Queue</a>
+      <a href="/action-required" class="nav-tab {% if active_nav == 'action_required' %}active{% endif %}">
+        Action Required
+        {% if open_issues_count > 0 %}
+        <span class="nav-badge">{{ open_issues_count }}</span>
+        {% endif %}
+      </a>
+      <a href="/schedule" class="nav-tab {% if active_nav == 'schedule' %}active{% endif %}">Schedule</a>
+      <a href="/activity" class="nav-tab {% if active_nav == 'activity' %}active{% endif %}">Activity</a>
+      <a href="/settings" class="nav-tab {% if active_nav == 'settings' %}active{% endif %}">Settings</a>
+    </div>
+  </nav>
+</header>
+
+<main class="container stack-lg">
+  {% block content %}{% endblock %}
+</main>
+
+<nav class="mobile-bottom-nav" aria-label="Mobile quick navigation">
+  <a href="/" class="mobile-tab {% if active_nav == 'overview' %}active{% endif %}">
+    <span class="mobile-tab-icon">◉</span>
+    <span>Overview</span>
+  </a>
+  <a href="/accounts" class="mobile-tab {% if active_nav == 'accounts' %}active{% endif %}">
+    <span class="mobile-tab-icon">⇄</span>
+    <span>Accounts</span>
+  </a>
+  <a href="/queue" class="mobile-tab {% if active_nav == 'queue' %}active{% endif %}">
+    <span class="mobile-tab-icon">☰</span>
+    <span>Queue</span>
+  </a>
+  <a href="/action-required" class="mobile-tab {% if active_nav == 'action_required' %}active{% endif %}">
+    <span class="mobile-tab-icon">
+      !
+      {% if open_issues_count > 0 %}<span class="mobile-dot">{{ open_issues_count }}</span>{% endif %}
+    </span>
+    <span>Actions</span>
+  </a>
+  <a href="/settings" class="mobile-tab {% if active_nav == 'settings' %}active{% endif %}">
+    <span class="mobile-tab-icon">⚙</span>
+    <span>Settings</span>
+  </a>
+</nav>
+{% endblock %}

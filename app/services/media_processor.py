@@ -313,6 +313,39 @@ class MediaProcessor:
             )
         return out_path
 
+    def generate_thumbnail(self, video_path: Path, output_name: str) -> Optional[Path]:
+        """Extract a lightweight 320px JPEG thumbnail for mobile dashboard cards."""
+        if not video_path.is_file() or not self.is_ffmpeg_available():
+            return None
+        self.settings.media_thumbnails_dir.mkdir(parents=True, exist_ok=True)
+        out_path = self.settings.media_thumbnails_dir / f"{Path(output_name).stem}.jpg"
+        if out_path.is_file() and out_path.stat().st_size > 0:
+            return out_path
+
+        for seek in ("00:00:01", "00:00:00"):
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                seek,
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=320:-2",
+                "-q:v",
+                "5",
+                str(out_path),
+            ]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+                if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+                    return out_path
+            except subprocess.TimeoutExpired:
+                continue
+        return None
+
     def format_caption(self, caption: str) -> str:
         """Keep caption completely unchanged by default; apply optional transforms only if enabled."""
         if not self.settings.caption_transform_enabled:

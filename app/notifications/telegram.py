@@ -1,4 +1,4 @@
-"""Telegram Bot API notifications and authorized administrator command handling."""
+"""Telegram Bot API notifications (with mobile dashboard links) and authorized admin commands."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import httpx
 
 from app.core.config import Settings
 from app.core.logging import sanitize_text
+from app.core.network import sanitize_url_for_logs
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +17,8 @@ logger = logging.getLogger(__name__)
 class TelegramNotifier:
     """Sends sanitized operational notifications and validates authorized admin commands.
 
-    Never transmits Instagram passwords, access tokens, API tokens, or session files.
+    Supports runtime encrypted overrides stored in SQLite (configured via Dashboard / Setup Wizard)
+    while falling back cleanly to environment variables. Never transmits passwords, tokens, or sessions.
     """
 
     def __init__(
@@ -26,23 +28,73 @@ class TelegramNotifier:
     ) -> None:
         self.settings = settings
         self._external_client = client
+        self._runtime_bot_token: Optional[str] = None
+        self._runtime_chat_id: Optional[str] = None
+        self._runtime_admin_ids: Optional[str] = None
+
+    def apply_runtime_overrides(
+        self,
+        *,
+        bot_token: Optional[str] = None,
+        chat_id: Optional[str] = None,
+        authorized_admin_ids: Optional[str] = None,
+    ) -> None:
+        if bot_token is not None:
+            self._runtime_bot_token = bot_token.strip() or None
+        if chat_id is not None:
+            self._runtime_chat_id = chat_id.strip() or None
+        if authorized_admin_ids is not None:
+            self._runtime_admin_ids = authorized_admin_ids.strip() or None
+
+    @property
+    def active_bot_token(self) -> str:
+        return self._runtime_bot_token or self.settings.telegram_bot_token
+
+    @property
+    def active_chat_id(self) -> str:
+        return self._runtime_chat_id or self.settings.telegram_chat_id
+
+    @property
+    def active_authorized_admin_ids(self) -> set[int]:
+        raw_str = (
+            self._runtime_admin_ids
+            if self._runtime_admin_ids is not None
+            else self.settings.telegram_authorized_admin_ids
+        )
+        ids: set[int] = set()
+        for raw in (raw_str or "").split(","):
+            raw = raw.strip()
+            if raw and raw.lstrip("-").isdigit():
+                ids.add(int(raw))
+        return ids
 
     @property
     def is_configured(self) -> bool:
-        return bool(self.settings.telegram_bot_token and self.settings.telegram_chat_id)
+        return bool(self.active_bot_token and self.active_chat_id)
+
+    def _dashboard_link(self, path: str) -> str:
+        base = self.settings.dashboard_public_url.strip().rstrip("/")
+        if not base:
+            return ""
+        clean = path if path.startswith("/") else f"/{path}"
+        return f"\nDashboard: {base}{clean}"
 
     def _sanitize(self, text: str) -> str:
-        return sanitize_text(text, self.settings.sensitive_values())
+        secrets = list(self.settings.sensitive_values())
+        if self._runtime_bot_token:
+            secrets.append(self._runtime_bot_token)
+        return sanitize_url_for_logs(sanitize_text(text, secrets))
 
     def send_message(self, text: str, *, chat_id: Optional[str] = None) -> bool:
         """Send a plain-text Telegram message. Returns True on delivery, False if unconfigured/failed."""
-        target_chat = chat_id or self.settings.telegram_chat_id
-        if not self.settings.telegram_bot_token or not target_chat:
+        token = self.active_bot_token
+        target_chat = chat_id or self.active_chat_id
+        if not token or not target_chat:
             logger.debug("Telegram not configured; skipping notification.")
             return False
 
         safe_text = self._sanitize(text)[:4096]
-        url = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/sendMessage"
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
         payload = {
             "chat_id": target_chat,
             "text": safe_text,
@@ -64,7 +116,15 @@ class TelegramNotifier:
             if close_after:
                 client.close()
 
-    # --- Structured Notification Templates (Section 11) ---
+    # --- Structured Notification Templates (with direct mobile dashboard deep links) ---
+
+    def notify_test(self) -> bool:
+        msg = (
+            "Instagram Migration — Test Notification\n\n"
+            "Telegram notifications are connected and working properly."
+            f"{self._dashboard_link('/')}"
+        )
+        return self.send_message(msg)
 
     def notify_published(
         self,
@@ -83,6 +143,7 @@ class TelegramNotifier:
             f"Destination: {dest_display}\n"
             f"Progress: {published_count} / {total_count}\n"
             f"Remaining: {remaining_count}"
+            f"{self._dashboard_link('/queue')}"
         )
         return self.send_message(msg)
 
@@ -100,7 +161,8 @@ class TelegramNotifier:
             f"Error Code: {error_code}\n"
             f"Attempts: {attempts}\n"
             f"Detail: {self._sanitize(error_message)[:500]}\n\n"
-            "Inspect the migration dashboard to retry or skip this video."
+            "Open Action Required on your phone to reconcile, retry, or skip."
+            f"{self._dashboard_link('/action-required')}"
         )
         return self.send_message(msg)
 
@@ -112,14 +174,15 @@ class TelegramNotifier:
         caption_preview: str,
         dashboard_url: str = "",
     ) -> bool:
-        link_line = f"\nDashboard: {dashboard_url}" if dashboard_url else ""
+        base = dashboard_url.strip().rstrip("/") or self.settings.dashboard_public_url.strip().rstrip("/")
+        link_line = f"\nDashboard: {base}/queue?status=AWAITING_APPROVAL" if base else ""
         snippet = self._sanitize(caption_preview).strip()[:240] or "(no caption)"
         msg = (
             "Instagram Migration — Ready for Manual Approval\n\n"
             f"Record: #{migration_id} ({source_shortcode})\n"
             f"Caption: {snippet}\n\n"
-            "Preview the prepared video in the dashboard, publish it on Instagram, "
-            f"and click Approve to confirm.{link_line}"
+            "Preview the prepared video on your phone, publish it natively on Instagram, "
+            f"and tap Approve to confirm.{link_line}"
         )
         return self.send_message(msg)
 
@@ -138,9 +201,10 @@ class TelegramNotifier:
             f"Category: {category}\n"
             f"{source_line}"
             f"Reason: {self._sanitize(reason)[:500]}\n\n"
-            "Open Instagram and resolve the issue manually. Then access the migration "
-            "dashboard to resume.\n\n"
+            "Open Instagram or the Action Required center on your phone to resolve the issue, "
+            "then verify connection and resume.\n\n"
             "No additional publication attempts will be made while the system is paused."
+            f"{self._dashboard_link('/action-required')}"
         )
         return self.send_message(msg)
 
@@ -154,6 +218,7 @@ class TelegramNotifier:
             f"{title}\n\n"
             f"Reason: {self._sanitize(reason)[:500]}\n\n"
             "No additional publication attempts will be made until resumed."
+            f"{self._dashboard_link('/action-required' if automatic else '/')}"
         )
         return self.send_message(msg)
 
@@ -161,6 +226,7 @@ class TelegramNotifier:
         msg = (
             "Instagram Migration — Resumed\n\n"
             f"Migration scheduling has been resumed by {actor}."
+            f"{self._dashboard_link('/')}"
         )
         return self.send_message(msg)
 
@@ -170,6 +236,7 @@ class TelegramNotifier:
             f"Available Space: {free_mb:.1f} MB\n"
             f"Configured Threshold: {threshold_mb} MB\n\n"
             "Downloading and importing have been suspended until disk space is freed."
+            f"{self._dashboard_link('/action-required')}"
         )
         return self.send_message(msg)
 
@@ -177,6 +244,7 @@ class TelegramNotifier:
         msg = (
             "Instagram Migration — Worker Unavailable\n\n"
             f"Detail: {self._sanitize(detail)[:500]}"
+            f"{self._dashboard_link('/action-required')}"
         )
         return self.send_message(msg)
 
@@ -185,6 +253,7 @@ class TelegramNotifier:
             "Instagram Migration — Completed\n\n"
             f"Published: {published_count} / {total_count}\n"
             "All eligible videos in the migration queue have been processed."
+            f"{self._dashboard_link('/')}"
         )
         return self.send_message(msg)
 
@@ -212,6 +281,7 @@ class TelegramNotifier:
             f"Needs Review: {needs_review}\n"
             f"Free Disk Space: {free_disk_mb:.1f} MB"
             f"{err_line}"
+            f"{self._dashboard_link('/')}"
         )
         return self.send_message(msg)
 
@@ -221,7 +291,7 @@ class TelegramNotifier:
         """Strictly verify Telegram sender ID against explicitly authorized admin IDs."""
         if user_id is None:
             return False
-        allowed = self.settings.authorized_telegram_admin_ids
+        allowed = self.active_authorized_admin_ids
         return bool(allowed) and int(user_id) in allowed
 
     def parse_webhook_command(self, update: dict[str, Any]) -> tuple[Optional[int], Optional[str], Optional[str]]:

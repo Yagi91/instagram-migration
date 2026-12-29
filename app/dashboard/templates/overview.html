@@ -1,0 +1,212 @@
+{% extends "layout.html" %}
+{% block title %}Overview — Instagram Content Migration{% endblock %}
+
+{% block content %}
+  {% if not stats.setup_completed %}
+  <div class="alert alert-info" role="status">
+    <div>
+      <strong>First-Time Setup (Step {{ stats.setup_step }} of 9)</strong>
+      <div class="text-sm muted">Complete the guided checklist before enabling recurring publishing.</div>
+    </div>
+    <a href="/setup" class="btn btn-primary btn-sm">Continue Setup Wizard</a>
+  </div>
+  {% endif %}
+
+  {% if stats.is_paused %}
+  <div class="alert alert-warning" role="alert">
+    <div>
+      <strong>Migration Paused</strong>
+      <div class="text-sm">{{ stats.pause_reason or 'Paused by administrator.' }}</div>
+    </div>
+    <div class="btn-group wrap">
+      {% if open_issues_count > 0 %}
+      <a href="/action-required" class="btn btn-secondary btn-sm">Open Action Required ({{ open_issues_count }})</a>
+      {% endif %}
+      <button type="button" class="btn btn-primary btn-sm" onclick="resumeMigration()">Resume Migration</button>
+    </div>
+  </div>
+  {% elif open_issues_count > 0 %}
+  <div class="alert alert-danger" role="alert">
+    <div>
+      <strong>{{ open_issues_count }} Issue{{ 's' if open_issues_count != 1 else '' }} Requiring Attention</strong>
+      <div class="text-sm">{{ open_issues[0].summary if open_issues else 'Review unresolved items in Action Required.' }}</div>
+    </div>
+    <a href="/action-required" class="btn btn-primary btn-sm">Review Action Required</a>
+  </div>
+  {% endif %}
+
+  {% if not stats.is_automated_provider %}
+  <div class="alert alert-subtle" role="status">
+    <div>
+      <strong>Semi-Automated Mode (Manual Approval)</strong>
+      <div class="text-sm muted">
+        Your active provider (<code>{{ stats.publishing_provider }}</code>) stages videos and captions for you to publish in the Instagram app, then confirm in Migration Queue.
+        <a href="/accounts">Switch to an automated provider</a> whenever ready.
+      </div>
+    </div>
+  </div>
+  {% elif not stats.auto_publish_enabled %}
+  <div class="alert alert-subtle" role="status">
+    <div>
+      <strong>Automatic Publishing Disabled</strong>
+      <div class="text-sm muted">
+        Provider <code>{{ stats.publishing_provider }}</code> is selected, but automatic scheduled uploads stay paused until enabled in <a href="/schedule">Schedule</a> or <a href="/setup">Setup Wizard</a>.
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  <!-- Progress & Controls -->
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <div>
+        <h2 class="section-title">Migration Progress</h2>
+        <div class="text-xs muted">
+          {% if accounts.source.username %}@{{ accounts.source.username }}{% else %}Source unset{% endif %}
+          →
+          {% if accounts.destination.username %}@{{ accounts.destination.username }}{% elif accounts.destination.account_identifier %}{{ accounts.destination.account_identifier }}{% else %}Destination unset{% endif %}
+        </div>
+      </div>
+      <div class="btn-group wrap">
+        {% if stats.is_paused %}
+        <button type="button" class="btn btn-primary btn-touch" onclick="resumeMigration()">Resume</button>
+        {% else %}
+        <button type="button" class="btn btn-warning btn-touch" onclick="openPauseModal()">Pause</button>
+        {% endif %}
+        <button type="button" class="btn btn-secondary btn-touch" onclick="runDryRun()">Dry Run</button>
+        <button type="button" class="btn btn-primary btn-touch" onclick="runNextMigration(false)">Run Next</button>
+      </div>
+    </div>
+
+    <div class="progress-wrap">
+      <div class="progress-head">
+        <span>{{ stats.published }} / {{ stats.total_discovered }} published</span>
+        <strong>{{ stats.completion_percentage }}%</strong>
+      </div>
+      <div class="progress-bar" role="progressbar" aria-valuenow="{{ stats.completion_percentage }}" aria-valuemin="0" aria-valuemax="100">
+        <div class="progress-fill" style="width: {{ stats.completion_percentage }}%"></div>
+      </div>
+    </div>
+
+    <div class="kpi-grid">
+      <a href="/queue" class="kpi kpi-link">
+        <span class="kpi-label">Discovered</span>
+        <span class="kpi-val">{{ stats.total_discovered }}</span>
+      </a>
+      <a href="/queue?status=PUBLISHED" class="kpi kpi-link">
+        <span class="kpi-label">Published</span>
+        <span class="kpi-val text-success">{{ stats.published }}</span>
+      </a>
+      <a href="/queue?status=PENDING" class="kpi kpi-link">
+        <span class="kpi-label">Remaining</span>
+        <span class="kpi-val">{{ stats.remaining }}</span>
+      </a>
+      <a href="/queue?status=AWAITING_APPROVAL" class="kpi kpi-link">
+        <span class="kpi-label">Awaiting Approval</span>
+        <span class="kpi-val text-info">{{ stats.awaiting_approval }}</span>
+      </a>
+      <a href="/queue?status=NEEDS_REVIEW" class="kpi kpi-link">
+        <span class="kpi-label">Needs Review</span>
+        <span class="kpi-val text-warning">{{ stats.needs_review }}</span>
+      </a>
+      <a href="/queue?status=FAILED" class="kpi kpi-link">
+        <span class="kpi-label">Failed</span>
+        <span class="kpi-val text-danger">{{ stats.failed }}</span>
+      </a>
+    </div>
+
+    <div class="meta-grid">
+      <div class="meta-item">
+        <span class="meta-label">Next Scheduled Slot</span>
+        <span class="meta-val">
+          {% if stats.next_scheduled_at %}{{ stats.next_scheduled_at.strftime('%Y-%m-%d %H:%M UTC') }}{% else %}Not scheduled{% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Estimated Completion</span>
+        <span class="meta-val">
+          {% if stats.estimated_completion_at %}{{ stats.estimated_completion_at.strftime('%Y-%m-%d') }}{% elif stats.total_discovered > 0 and stats.remaining == 0 %}Complete{% else %}—{% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Publishing Provider</span>
+        <span class="meta-val">
+          {{ active_provider_info.name if active_provider_info else stats.publishing_provider }}
+          <span class="badge badge-auth-{{ accounts.destination.auth_status }}">{{ accounts.destination.auth_status }}</span>
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Last Published</span>
+        <span class="meta-val">
+          {% if stats.last_successful_published_at %}{{ stats.last_successful_published_at.strftime('%Y-%m-%d %H:%M UTC') }}{% else %}None yet{% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Available VPS Disk</span>
+        <span class="meta-val {% if stats.disk_low %}text-danger{% endif %}">
+          {{ '%.0f'|format(stats.free_disk_mb) }} MB free{% if stats.disk_low %} (LOW){% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Schedule &amp; Ordering</span>
+        <span class="meta-val">Every {{ stats.publishing_interval_hours }}h · {{ stats.preferred_publish_time }} {{ stats.timezone }} · {{ stats.migration_ordering }}</span>
+      </div>
+    </div>
+
+    {% if stats.last_error %}
+    <div class="text-sm text-danger">
+      <strong>Last Error:</strong> {{ stats.last_error }}
+    </div>
+    {% endif %}
+  </section>
+
+  <!-- Next Video Up -->
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <h2 class="section-title">Next Video in Queue</h2>
+      <a href="/queue" class="btn btn-secondary btn-sm">Open Full Queue</a>
+    </div>
+    {% if next_candidate %}
+    <div class="next-video-card">
+      <div class="thumb-box">
+        {% if next_candidate.has_thumbnail %}
+        <img src="/api/media/{{ next_candidate.id }}/thumbnail" alt="Thumbnail for {{ next_candidate.source_shortcode }}" loading="lazy" />
+        {% else %}
+        <div class="thumb-placeholder">Lazy Download</div>
+        {% endif %}
+      </div>
+      <div class="stack-sm flex-1">
+        <div class="row-between wrap gap-sm">
+          <div>
+            <span class="badge badge-{{ next_candidate.status|lower }}">{{ next_candidate.status }}</span>
+            <strong class="mono-sm">{{ next_candidate.source_shortcode }}</strong>
+          </div>
+          <span class="text-xs muted">
+            {% if next_candidate.video_duration %}{{ '%.1f'|format(next_candidate.video_duration) }}s{% endif %}
+          </span>
+        </div>
+        <div class="caption-preview text-sm">{{ next_candidate.effective_caption or '(No caption)' }}</div>
+        <div class="btn-group wrap">
+          <a href="/queue?status={{ next_candidate.status }}" class="btn btn-secondary btn-sm">Manage in Queue</a>
+          {% if next_candidate.source_url %}
+          <a href="{{ next_candidate.source_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-sm">Source Post</a>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+    {% elif stats.total_discovered > 0 and stats.remaining == 0 %}
+    <div class="empty-state">
+      <strong>Migration Queue Complete!</strong>
+      <div class="text-sm muted">All {{ stats.published }} eligible videos have been migrated. The worker is idle.</div>
+    </div>
+    {% else %}
+    <div class="empty-state">
+      <div>No videos discovered yet.</div>
+      <div class="btn-group center-row" style="margin-top: 0.75rem;">
+        <a href="/accounts" class="btn btn-primary btn-sm">Configure Source &amp; Discover</a>
+        <a href="/setup" class="btn btn-secondary btn-sm">Run Setup Wizard</a>
+      </div>
+    </div>
+    {% endif %}
+  </section>
+{% endblock %}

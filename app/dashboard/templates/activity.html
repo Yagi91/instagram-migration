@@ -1,0 +1,78 @@
+{% extends "layout.html" %}
+{% block title %}Activity &amp; Diagnostics — Instagram Content Migration{% endblock %}
+
+{% block content %}
+  <!-- System Diagnostics & Operations (moved off Overview) -->
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <div>
+        <h2 class="section-title">System Diagnostics &amp; Maintenance</h2>
+        <div class="text-xs muted">SQLite WAL health, media toolchain, backups, and storage cleanup.</div>
+      </div>
+      <div class="btn-group wrap">
+        <a href="/api/export" class="btn btn-secondary btn-sm">Export CSV</a>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="triggerBackup()">Backup DB</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="triggerCleanup()">Run Cleanup</button>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="triggerDailyReport()">Send Daily Report</button>
+      </div>
+    </div>
+
+    <div class="meta-grid">
+      <div class="meta-item">
+        <span class="meta-label">SQLite Database</span>
+        <span class="meta-val {% if diagnostics.database_ok %}text-success{% else %}text-danger{% endif %}">
+          {{ 'Healthy' if diagnostics.database_ok else 'Error' }} (journal={{ diagnostics.journal_mode }})
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">FFmpeg / FFprobe</span>
+        <span class="meta-val {% if diagnostics.ffmpeg_ok and diagnostics.ffprobe_ok %}text-success{% else %}text-danger{% endif %}">
+          FFmpeg {{ 'OK' if diagnostics.ffmpeg_ok else 'Missing' }} · FFprobe {{ 'OK' if diagnostics.ffprobe_ok else 'Missing' }}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">VPS Storage</span>
+        <span class="meta-val {% if stats.disk_low %}text-danger{% endif %}">
+          {{ '%.0f'|format(stats.free_disk_mb) }} MB free / {{ '%.0f'|format(stats.total_disk_mb) }} MB total (threshold {{ diagnostics.min_free_disk_mb }} MB)
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Retention Policy</span>
+        <span class="meta-val">
+          Published media: {{ diagnostics.retention_days }}d · Logs: {{ diagnostics.log_retention_days }}d
+        </span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Activity Log -->
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <h2 class="section-title">Activity Log ({{ total_logs }})</h2>
+      <div class="pill-row">
+        <a href="/activity" class="filter-pill {% if not level_filter %}active{% endif %}">All</a>
+        <a href="/activity?level=ERROR" class="filter-pill {% if level_filter == 'ERROR' %}active{% endif %}">Errors</a>
+        <a href="/activity?level=WARNING" class="filter-pill {% if level_filter == 'WARNING' %}active{% endif %}">Warnings</a>
+        <a href="/activity?level=INFO" class="filter-pill {% if level_filter == 'INFO' %}active{% endif %}">Info</a>
+      </div>
+    </div>
+
+    {% if logs %}
+    <div class="log-list log-list-tall">
+      {% for entry in logs %}
+      <div class="log-row">
+        <span class="badge badge-log-{{ entry.level|lower }}">{{ entry.level }}</span>
+        <span class="mono-sm muted">{{ entry.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</span>
+        <span class="font-medium">{{ entry.event_type }}</span>
+        {% if entry.migration_id %}
+        <a href="/queue?search={{ entry.migration_id }}" class="link-xs">#{{ entry.migration_id }}</a>
+        {% endif %}
+        <span class="log-msg">{{ entry.message }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="empty-state">No activity recorded yet.</div>
+    {% endif %}
+  </section>
+{% endblock %}

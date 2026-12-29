@@ -1,4 +1,5 @@
 {
+  "id": "IgMigWf07Bckup07",
   "name": "07 - Daily SQLite Database Backup & Retention Cleanup",
   "active": false,
   "settings": {
@@ -11,7 +12,10 @@
       "name": "Daily at 03:00 Africa/Douala",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [220, 300],
+      "position": [
+        220,
+        300
+      ],
       "parameters": {
         "rule": {
           "interval": [
@@ -30,7 +34,10 @@
       "name": "Create Verified SQLite Backup",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [480, 300],
+      "position": [
+        480,
+        300
+      ],
       "parameters": {
         "method": "POST",
         "url": "http://worker:8000/api/maintenance/backup",
@@ -52,7 +59,10 @@
       "name": "Run Media & Log Retention Cleanup",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [760, 300],
+      "position": [
+        760,
+        300
+      ],
       "parameters": {
         "method": "POST",
         "url": "http://worker:8000/api/maintenance/cleanup",
@@ -72,10 +82,26 @@
   ],
   "connections": {
     "Daily at 03:00 Africa/Douala": {
-      "main": [[{ "node": "Create Verified SQLite Backup", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Create Verified SQLite Backup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Create Verified SQLite Backup": {
-      "main": [[{ "node": "Run Media & Log Retention Cleanup", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Run Media & Log Retention Cleanup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   }
 }

@@ -1,0 +1,266 @@
+{% extends "layout.html" %}
+{% block title %}Migration Queue — Instagram Content Migration{% endblock %}
+
+{% block content %}
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <div>
+        <h2 class="section-title">Migration Queue ({{ total_records }})</h2>
+        <div class="text-xs muted">Preview videos, edit or copy captions, set manual order, approve, retry, skip, or reconcile.</div>
+      </div>
+      <div class="btn-group wrap">
+        <button type="button" class="btn btn-primary btn-sm" onclick="openModal('import-modal')">Import ZIP</button>
+        <a href="/accounts" class="btn btn-secondary btn-sm">Discover Source</a>
+        <a href="/api/export" class="btn btn-ghost btn-sm">CSV</a>
+      </div>
+    </div>
+
+    <div class="pill-row">
+      {% for val, label in quick_filters %}
+      <a
+        href="/queue{% if val %}?status={{ val }}{% endif %}{% if search %}{{ '&' if val else '?' }}search={{ search }}{% endif %}"
+        class="filter-pill {% if status_filter == val %}active{% endif %}"
+      >{{ label }}</a>
+      {% endfor %}
+    </div>
+
+    <form method="get" action="/queue" class="filter-bar">
+      <select name="status" aria-label="Filter by status">
+        <option value="">All statuses</option>
+        {% for s in all_statuses %}
+        <option value="{{ s }}" {% if status_filter == s %}selected{% endif %}>{{ s }}</option>
+        {% endfor %}
+      </select>
+      <input type="text" name="search" value="{{ search }}" placeholder="Search shortcode or caption..." />
+      <button type="submit" class="btn btn-secondary btn-sm">Filter</button>
+      {% if status_filter or search %}
+      <a href="/queue" class="btn btn-ghost btn-sm">Clear</a>
+      {% endif %}
+    </form>
+
+    {% if records %}
+    <div class="queue-list">
+      {% for rec in records %}
+      <article class="queue-card" data-record-id="{{ rec.id }}">
+        <div class="queue-thumb">
+          {% if rec.has_thumbnail %}
+          <img
+            src="/api/media/{{ rec.id }}/thumbnail"
+            alt="Video thumbnail {{ rec.source_shortcode }}"
+            loading="lazy"
+            onclick="openPreview({{ rec.id }}, {{ rec.source_shortcode|tojson }})"
+          />
+          {% else %}
+          <div class="thumb-placeholder">
+            <span>Pending Download</span>
+          </div>
+          {% endif %}
+          {% if rec.video_duration %}
+          <span class="thumb-duration">{{ '%.0f'|format(rec.video_duration) }}s</span>
+          {% endif %}
+        </div>
+
+        <div class="queue-body stack-sm">
+          <div class="row-between wrap gap-sm">
+            <div class="row-inline wrap gap-sm">
+              <span class="badge badge-{{ rec.status|lower }}">{{ rec.status }}</span>
+              <strong class="mono-sm">{{ rec.source_shortcode }}</strong>
+              <span class="text-xs muted">#{{ rec.id }} · @{{ rec.source_account }}</span>
+            </div>
+            <div class="row-inline gap-sm">
+              <label class="text-xs muted" for="order-{{ rec.id }}">Order</label>
+              <input
+                id="order-{{ rec.id }}"
+                type="number"
+                min="0"
+                class="order-input"
+                value="{{ rec.manual_order if rec.manual_order is not none else '' }}"
+                placeholder="—"
+                onchange="updateOrder({{ rec.id }}, this.value)"
+              />
+            </div>
+          </div>
+
+          <div class="caption-preview text-sm">{{ rec.effective_caption or '(No caption)' }}</div>
+
+          <div class="queue-meta text-xs muted">
+            {% if rec.original_published_at %}
+            <span>Original: {{ rec.original_published_at.strftime('%Y-%m-%d') }}</span>
+            {% endif %}
+            {% if rec.media_size %}
+            <span>Size: {{ '%.1f'|format(rec.media_size / 1048576) }} MB</span>
+            {% endif %}
+            {% if rec.attempts > 0 %}
+            <span>Attempts: {{ rec.attempts }}</span>
+            {% endif %}
+            {% if rec.external_job_status %}
+            <span>External Job: {{ rec.external_job_status }}</span>
+            {% endif %}
+            {% if rec.source_url %}
+            <a href="{{ rec.source_url }}" target="_blank" rel="noopener noreferrer">Source ↗</a>
+            {% endif %}
+            {% if rec.destination_post_url %}
+            <a href="{{ rec.destination_post_url }}" target="_blank" rel="noopener noreferrer" class="text-success">Published Post ↗</a>
+            {% endif %}
+          </div>
+
+          {% if rec.last_error %}
+          <div class="text-xs text-danger">{{ rec.last_error }}</div>
+          {% endif %}
+
+          <div class="action-wrap">
+            {% if rec.has_local_media %}
+            <button type="button" class="btn btn-secondary btn-xs" onclick="openPreview({{ rec.id }}, {{ rec.source_shortcode|tojson }})">Preview</button>
+            {% endif %}
+            <button type="button" class="btn btn-secondary btn-xs" onclick='copyCaptionText({{ rec.effective_caption|tojson }})'>Copy Caption</button>
+            <button type="button" class="btn btn-secondary btn-xs" onclick='openCaptionModal({{ rec.id }}, {{ rec.effective_caption|tojson }})'>Edit Caption</button>
+            {% if rec.status in ['AWAITING_APPROVAL', 'READY'] %}
+            <button type="button" class="btn btn-primary btn-xs" onclick="openApproveModal({{ rec.id }}, {{ rec.source_shortcode|tojson }})">Approve</button>
+            {% endif %}
+            {% if rec.status == 'NEEDS_REVIEW' %}
+            <button type="button" class="btn btn-warning btn-xs" onclick="openReconcileModal({{ rec.id }}, {{ rec.source_shortcode|tojson }})">Reconcile</button>
+            {% endif %}
+            {% if rec.status in ['FAILED', 'PAUSED', 'SKIPPED'] %}
+            <button type="button" class="btn btn-secondary btn-xs" onclick="retryRecord({{ rec.id }})">Retry</button>
+            {% endif %}
+            {% if rec.status not in ['PUBLISHED', 'SKIPPED'] %}
+            <button type="button" class="btn btn-ghost btn-xs" onclick="skipRecord({{ rec.id }})">Skip</button>
+            {% endif %}
+          </div>
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="empty-state">
+      No migration videos match this filter.
+    </div>
+    {% endif %}
+  </section>
+
+  <!-- Video Preview Modal -->
+  <div id="preview-modal" class="modal-backdrop" hidden>
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 id="preview-title">Video Preview</h3>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('preview-modal')">Close</button>
+      </div>
+      <div class="modal-body">
+        <video id="preview-video" controls playsinline style="width: 100%; max-height: 65vh; border-radius: 8px; background: #000;"></video>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Caption Modal -->
+  <div id="caption-modal" class="modal-backdrop" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Edit Destination Caption</h3>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('caption-modal')">Close</button>
+      </div>
+      <form id="caption-form" class="modal-body stack-md" onsubmit="submitCaption(event)">
+        <input type="hidden" id="caption-record-id" />
+        <label class="field">
+          <span>Destination Caption (original caption is preserved in database)</span>
+          <textarea id="caption-text" rows="6" maxlength="2200"></textarea>
+        </label>
+        <div class="row-end gap-sm">
+          <button type="button" class="btn btn-ghost" onclick="closeModal('caption-modal')">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Caption</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Approve Modal -->
+  <div id="approve-modal" class="modal-backdrop" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="approve-title">Approve Publication</h3>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('approve-modal')">Close</button>
+      </div>
+      <form id="approve-form" class="modal-body stack-md" onsubmit="submitApprove(event)">
+        <input type="hidden" id="approve-record-id" />
+        <p class="text-sm muted">
+          If you posted this video manually in the Instagram app, paste the new Reel URL to mark it PUBLISHED.
+          Or trigger the active automated provider now.
+        </p>
+        <label class="field">
+          <span>Destination Post URL (optional)</span>
+          <input type="url" id="approve-url" placeholder="https://www.instagram.com/reel/..." />
+        </label>
+        <label class="field">
+          <span>Destination Post ID (optional)</span>
+          <input type="text" id="approve-post-id" placeholder="17900000000000" />
+        </label>
+        {% if stats.is_automated_provider %}
+        <label class="checkbox-field">
+          <input type="checkbox" id="approve-publish-now" />
+          <span>Publish immediately via {{ stats.publishing_provider }}</span>
+        </label>
+        {% endif %}
+        <div class="row-end gap-sm">
+          <button type="button" class="btn btn-ghost" onclick="closeModal('approve-modal')">Cancel</button>
+          <button type="submit" class="btn btn-primary">Confirm Approval</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Reconcile Modal -->
+  <div id="reconcile-modal" class="modal-backdrop" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="reconcile-title">Reconcile Uncertain Publication</h3>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('reconcile-modal')">Close</button>
+      </div>
+      <form id="reconcile-form" class="modal-body stack-md" onsubmit="submitReconcile(event)">
+        <input type="hidden" id="reconcile-record-id" />
+        <p class="text-sm muted">Check your destination Instagram profile first to avoid duplicate uploads.</p>
+        <label class="field">
+          <span>Resolution</span>
+          <select id="reconcile-resolution">
+            <option value="mark_published">Already published on Instagram → Mark PUBLISHED</option>
+            <option value="requeue">NOT on Instagram → Requeue for retry</option>
+            <option value="skip">Skip permanently</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Destination Post URL (if already published)</span>
+          <input type="url" id="reconcile-url" placeholder="https://www.instagram.com/reel/..." />
+        </label>
+        <label class="field">
+          <span>Administrator Note</span>
+          <input type="text" id="reconcile-note" placeholder="Verified manually on Instagram profile" />
+        </label>
+        <div class="row-end gap-sm">
+          <button type="button" class="btn btn-ghost" onclick="closeModal('reconcile-modal')">Cancel</button>
+          <button type="submit" class="btn btn-primary">Apply Reconciliation</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Import Modal -->
+  <div id="import-modal" class="modal-backdrop" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Import Instagram Export ZIP</h3>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('import-modal')">Close</button>
+      </div>
+      <div class="modal-body stack-md">
+        <form onsubmit="submitUploadImport(event)" class="stack-sm">
+          <label class="field">
+            <span>Source Account Handle (optional)</span>
+            <input type="text" id="upload-source-account" value="{{ source_username }}" placeholder="old_account" />
+          </label>
+          <label class="field">
+            <span>ZIP Archive</span>
+            <input type="file" id="upload-zip-file" accept=".zip" required />
+          </label>
+          <button type="submit" class="btn btn-primary btn-touch">Upload &amp; Import ZIP</button>
+        </form>
+      </div>
+    </div>
+  </div>
+{% endblock %}

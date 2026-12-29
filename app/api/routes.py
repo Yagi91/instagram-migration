@@ -1,4 +1,4 @@
-"""Documented FastAPI HTTP endpoints for n8n orchestration and dashboard operations."""
+"""Documented FastAPI HTTP endpoints for n8n orchestration, accounts, webhooks, wizard, and dashboard."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
-    Response,
+    Request,
     UploadFile,
     status,
 )
@@ -24,29 +24,51 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 from app.api.deps import get_app_settings, get_engine, require_api_auth
 from app.core.config import Settings
-from app.core.exceptions import AccountInterventionRequiredError, InsufficientDiskSpaceError
-from app.models.migration import ActivityLog, MigrationRecord, WorkerTask
+from app.core.exceptions import (
+    AccountInterventionRequiredError,
+    AuthenticationError,
+    InsufficientDiskSpaceError,
+)
+from app.models.migration import ActivityLog, InterventionIssue, MigrationRecord, WorkerTask
 from app.schemas.migration import (
+    AccountConnectionOut,
+    AccountsOverviewResponse,
     ActivityLogListResponse,
     ActivityLogOut,
     ApproveRequest,
     BackupResponse,
     CaptionUpdateRequest,
     CleanupResponse,
+    ConnectionTestResponse,
+    DestinationAccountConnectRequest,
     HealthResponse,
     ImportRequest,
     ImportResponse,
+    InterventionIssueListResponse,
+    InterventionIssueOut,
     MigrationListResponse,
     MigrationRecordOut,
     OrderUpdateRequest,
     PauseRequest,
+    ProxySettingsOut,
+    ProxySettingsUpdateRequest,
+    ProxyTestResponse,
     ReconcileRequest,
+    ResolveIssueRequest,
+    ResumeRequest,
     RunNextRequest,
     RunNextResponse,
     ScheduleDueResponse,
     ScheduleUpdateRequest,
+    SetupStateResponse,
+    SetupStepUpdateRequest,
+    SourceAccountConfigRequest,
+    SourceDiscoverRequest,
     StatisticsResponse,
     StatusResponse,
+    TelegramSettingsOut,
+    TelegramSettingsUpdateRequest,
+    WebhookCallbackRequest,
     WorkerTaskOut,
 )
 from app.services.media_processor import MediaProcessor
@@ -62,6 +84,11 @@ def _serialize_record(rec: MigrationRecord) -> MigrationRecordOut:
             meta = json.loads(rec.media_metadata_json)
         except json.JSONDecodeError:
             meta = None
+    has_thumb = bool(rec.thumbnail_path and Path(rec.thumbnail_path).is_file())
+    has_media = bool(
+        (rec.processed_media_path and Path(rec.processed_media_path).is_file())
+        or (rec.local_media_path and Path(rec.local_media_path).is_file())
+    )
     return MigrationRecordOut(
         id=rec.id,
         source_account=rec.source_account,
@@ -73,6 +100,9 @@ def _serialize_record(rec: MigrationRecord) -> MigrationRecordOut:
         original_published_at=rec.original_published_at,
         local_media_path=rec.local_media_path,
         processed_media_path=rec.processed_media_path,
+        thumbnail_path=rec.thumbnail_path,
+        has_thumbnail=has_thumb,
+        has_local_media=has_media,
         media_sha256=rec.media_sha256,
         media_size=rec.media_size,
         video_duration=rec.video_duration,
@@ -81,6 +111,9 @@ def _serialize_record(rec: MigrationRecord) -> MigrationRecordOut:
         destination_post_id=rec.destination_post_id,
         destination_post_url=rec.destination_post_url,
         destination_container_id=rec.destination_container_id,
+        external_job_id=rec.external_job_id,
+        external_job_status=rec.external_job_status,
+        external_submitted_at=rec.external_submitted_at,
         attempts=rec.attempts,
         manual_order=rec.manual_order,
         last_error=rec.last_error,
@@ -106,6 +139,32 @@ def _serialize_log(entry: ActivityLog) -> ActivityLogOut:
         message=entry.message,
         details=details,
         created_at=entry.created_at,
+    )
+
+
+def _serialize_issue(issue: InterventionIssue) -> InterventionIssueOut:
+    opts: list[str] = []
+    if issue.action_options_json:
+        try:
+            parsed = json.loads(issue.action_options_json)
+            if isinstance(parsed, list):
+                opts = [str(o) for o in parsed]
+        except json.JSONDecodeError:
+            opts = []
+    return InterventionIssueOut(
+        id=issue.id,
+        category=issue.category,
+        status=issue.status,
+        affected_account=issue.affected_account,
+        migration_id=issue.migration_id,
+        summary=issue.summary,
+        detail=issue.detail,
+        recommended_resolution=issue.recommended_resolution,
+        action_options=opts,
+        created_at=issue.created_at,
+        updated_at=issue.updated_at,
+        resolved_at=issue.resolved_at,
+        resolved_by=issue.resolved_by,
     )
 
 
@@ -154,7 +213,7 @@ def health(engine: MigrationEngine = Depends(get_engine)) -> HealthResponse:
     )
 
 
-# --- Protected Internal Worker API ---
+# --- Status, Statistics & Live Schedule ---
 
 
 @router.get("/api/status", response_model=StatusResponse, tags=["Status"])
@@ -194,6 +253,318 @@ def get_schedule_due(
     engine: MigrationEngine = Depends(get_engine),
 ) -> ScheduleDueResponse:
     return ScheduleDueResponse(**engine.get_schedule_due())
+
+
+# --- Accounts, Source Discovery & Provider Management (Phase 3) ---
+
+
+@router.get("/api/accounts", response_model=AccountsOverviewResponse, tags=["Accounts"])
+def get_accounts(
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> AccountsOverviewResponse:
+    data = engine.get_accounts_overview()
+    return AccountsOverviewResponse(
+        source=AccountConnectionOut(**data["source"]),
+        destination=AccountConnectionOut(**data["destination"]),
+        providers=data["providers"],
+    )
+
+
+@router.put("/api/accounts/source", response_model=AccountConnectionOut, tags=["Accounts"])
+def configure_source_account(
+    payload: SourceAccountConfigRequest,
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> AccountConnectionOut:
+    try:
+        res = engine.configure_source_account(
+            source_input=payload.source_input, provider=payload.provider
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return AccountConnectionOut(**res)
+
+
+@router.post("/api/accounts/source/test", response_model=ConnectionTestResponse, tags=["Accounts"])
+def test_source_account(
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> ConnectionTestResponse:
+    res = engine.test_source_account()
+    return ConnectionTestResponse(
+        **{k: v for k, v in res.items() if k != "account"},
+        account=AccountConnectionOut(**res["account"]),
+    )
+
+
+@router.post("/api/accounts/source/discover", response_model=ImportResponse, tags=["Accounts"])
+def discover_source_content(
+    payload: Optional[SourceDiscoverRequest] = None,
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> ImportResponse:
+    req = payload or SourceDiscoverRequest()
+    try:
+        res = engine.discover_source_content(
+            source_input=req.source_input,
+            max_items=req.max_items,
+            download_media=req.download_media,
+        )
+        return ImportResponse(**res)
+    except InsufficientDiskSpaceError as exc:
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
+    except AccountInterventionRequiredError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put(
+    "/api/accounts/destination",
+    response_model=ConnectionTestResponse,
+    tags=["Accounts"],
+)
+def connect_destination_account(
+    payload: DestinationAccountConnectRequest,
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> ConnectionTestResponse:
+    try:
+        res = engine.connect_destination_account(
+            provider=payload.provider,
+            username=payload.username,
+            account_identifier=payload.account_identifier,
+            access_token=payload.access_token,
+            api_key=payload.api_key,
+            profile_username=payload.profile_username,
+            webhook_url=payload.webhook_url,
+            webhook_status_url=payload.webhook_status_url,
+            webhook_secret=payload.webhook_secret,
+            webhook_idempotent=payload.webhook_idempotent,
+            credential_expires_at=payload.credential_expires_at,
+            test_after_save=payload.test_after_save,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ConnectionTestResponse(
+        **{k: v for k, v in res.items() if k != "account"},
+        account=AccountConnectionOut(**res["account"]),
+    )
+
+
+@router.post(
+    "/api/accounts/destination/test",
+    response_model=ConnectionTestResponse,
+    tags=["Accounts"],
+)
+def test_destination_connection(
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> ConnectionTestResponse:
+    res = engine.test_destination_connection()
+    return ConnectionTestResponse(
+        **{k: v for k, v in res.items() if k != "account"},
+        account=AccountConnectionOut(**res["account"]),
+    )
+
+
+@router.post("/api/accounts/destination/reconnect-url", tags=["Accounts"])
+def generate_destination_reconnect_url(
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> dict[str, Any]:
+    url = engine.generate_destination_reconnect_url()
+    return {
+        "reconnect_url": url,
+        "supported": bool(url),
+        "message": (
+            "Open the reconnect URL on your phone or browser to re-authorize Instagram."
+            if url
+            else "The active provider does not supply a hosted OAuth reconnect link; update credentials in Accounts."
+        ),
+    }
+
+
+@router.post(
+    "/api/accounts/destination/disconnect",
+    response_model=AccountConnectionOut,
+    tags=["Accounts"],
+)
+def disconnect_destination_account(
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> AccountConnectionOut:
+    return AccountConnectionOut(**engine.disconnect_destination_account())
+
+
+# --- Action Required (Manual Intervention Center) ---
+
+
+@router.get("/api/issues", response_model=InterventionIssueListResponse, tags=["Action Required"])
+def list_issues(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    limit: int = Query(default=100, ge=1, le=500),
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> InterventionIssueListResponse:
+    res = engine.list_issues(status=status_filter, limit=limit)
+    return InterventionIssueListResponse(
+        open_count=res["open_count"],
+        total=res["total"],
+        items=[_serialize_issue(i) for i in res["items"]],
+    )
+
+
+@router.post(
+    "/api/issues/{issue_id}/resolve",
+    response_model=InterventionIssueOut,
+    tags=["Action Required"],
+)
+def resolve_issue(
+    issue_id: int,
+    payload: Optional[ResolveIssueRequest] = None,
+    auth_actor: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> InterventionIssueOut:
+    req = payload or ResolveIssueRequest()
+    try:
+        issue = engine.resolve_issue(
+            issue_id, new_status=req.status, note=req.note, actor=auth_actor
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return _serialize_issue(issue)
+
+
+# --- Outbound Proxy & Telegram Settings ---
+
+
+@router.get("/api/settings/proxy", response_model=ProxySettingsOut, tags=["Settings"])
+def get_proxy_settings(
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> ProxySettingsOut:
+    return ProxySettingsOut(**engine.get_proxy_settings())
+
+
+@router.put("/api/settings/proxy", response_model=ProxySettingsOut, tags=["Settings"])
+def update_proxy_settings(
+    payload: ProxySettingsUpdateRequest,
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> ProxySettingsOut:
+    try:
+        res = engine.update_proxy_settings(
+            enabled=payload.enabled,
+            proxy_url=payload.proxy_url,
+            clear_proxy_url=payload.clear_proxy_url,
+            timeout_seconds=payload.timeout_seconds,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ProxySettingsOut(**res)
+
+
+@router.post("/api/settings/proxy/test", response_model=ProxyTestResponse, tags=["Settings"])
+def test_proxy_settings(
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> ProxyTestResponse:
+    return ProxyTestResponse(**engine.test_proxy())
+
+
+@router.get("/api/settings/telegram", response_model=TelegramSettingsOut, tags=["Settings"])
+def get_telegram_settings(
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> TelegramSettingsOut:
+    return TelegramSettingsOut(**engine.get_telegram_settings())
+
+
+@router.put("/api/settings/telegram", response_model=TelegramSettingsOut, tags=["Settings"])
+def update_telegram_settings(
+    payload: TelegramSettingsUpdateRequest,
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> TelegramSettingsOut:
+    res = engine.update_telegram_settings(
+        bot_token=payload.bot_token,
+        chat_id=payload.chat_id,
+        authorized_admin_ids=payload.authorized_admin_ids,
+        clear_bot_token=payload.clear_bot_token,
+    )
+    return TelegramSettingsOut(**res)
+
+
+@router.post("/api/settings/telegram/test", tags=["Settings"])
+def test_telegram_settings(
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> dict[str, Any]:
+    return engine.test_telegram()
+
+
+# --- First-Time Setup Wizard ---
+
+
+@router.get("/api/setup", response_model=SetupStateResponse, tags=["Setup"])
+def get_setup_state(
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> SetupStateResponse:
+    return SetupStateResponse(**engine.get_setup_state())
+
+
+@router.patch("/api/setup", response_model=SetupStateResponse, tags=["Setup"])
+def update_setup_state(
+    payload: SetupStepUpdateRequest,
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> SetupStateResponse:
+    return SetupStateResponse(
+        **engine.update_setup_state(
+            step=payload.step,
+            completed=payload.completed,
+            enable_auto_publish=payload.enable_auto_publish,
+        )
+    )
+
+
+# --- Signed Webhook Publishing Callback (HMAC + Timestamp + Nonce Replay Protection) ---
+
+
+@router.post("/api/webhooks/publishing/callback", tags=["Webhooks"])
+async def publishing_webhook_callback(
+    request: Request,
+    x_migration_signature: str = Header(default="", alias="X-Migration-Signature"),
+    x_migration_timestamp: str = Header(default="", alias="X-Migration-Timestamp"),
+    x_migration_nonce: str = Header(default="", alias="X-Migration-Nonce"),
+    engine: MigrationEngine = Depends(get_engine),
+) -> dict[str, Any]:
+    raw_body = await request.body()
+    try:
+        parsed = WebhookCallbackRequest.model_validate_json(raw_body)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid webhook callback payload: {exc}") from exc
+
+    try:
+        return engine.handle_webhook_callback(
+            raw_body=raw_body,
+            timestamp=x_migration_timestamp,
+            signature=x_migration_signature,
+            nonce=x_migration_nonce,
+            payload=parsed.model_dump(),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+# --- Migrations Queue Endpoints ---
 
 
 @router.get("/api/migrations", response_model=MigrationListResponse, tags=["Migrations"])
@@ -250,6 +621,7 @@ def import_content(
                 source_path=payload.source_path,
                 source_account=payload.source_account,
                 max_items=payload.max_items,
+                download_media=payload.download_media,
             ),
         )
         return _serialize_task(task)
@@ -260,6 +632,7 @@ def import_content(
             source_path=payload.source_path,
             source_account=payload.source_account,
             max_items=payload.max_items,
+            download_media=payload.download_media,
         )
         return ImportResponse(**res)
     except FileNotFoundError as exc:
@@ -280,7 +653,6 @@ async def upload_and_import_archive(
     engine: MigrationEngine = Depends(get_engine),
     settings: Settings = Depends(get_app_settings),
 ) -> ImportResponse:
-    """Upload an official Instagram export ZIP archive via dashboard and import it."""
     if not file.filename or not file.filename.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="Only .zip Instagram export archives are supported.")
 
@@ -495,10 +867,15 @@ def pause_migration(
 
 @router.post("/api/migration/resume", tags=["Control"])
 def resume_migration(
+    payload: Optional[ResumeRequest] = None,
     _auth: str = Depends(require_api_auth),
     engine: MigrationEngine = Depends(get_engine),
 ) -> dict[str, Any]:
-    return engine.resume()
+    req = payload or ResumeRequest()
+    try:
+        return engine.resume(verify_auth=not req.skip_auth_check)
+    except AuthenticationError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @router.post("/api/migration/dry-run", response_model=RunNextResponse, tags=["Control"])
@@ -574,10 +951,25 @@ def preview_media(
     media_path = Path(path_str).resolve()
     if not media_path.is_file():
         raise HTTPException(status_code=404, detail="Media file no longer exists on disk")
-    # Ensure path stays within DATA_DIR
     if not str(media_path).startswith(str(settings.data_dir.resolve())):
         raise HTTPException(status_code=403, detail="Access denied")
     return FileResponse(path=str(media_path), media_type="video/mp4", filename=media_path.name)
+
+
+@router.get("/api/media/{migration_id}/thumbnail", tags=["Media"])
+def preview_thumbnail(
+    migration_id: int,
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+    settings: Settings = Depends(get_app_settings),
+) -> FileResponse:
+    thumb = engine.ensure_record_thumbnail(migration_id)
+    if thumb is None or not thumb.is_file():
+        raise HTTPException(status_code=404, detail="Thumbnail not available")
+    resolved = thumb.resolve()
+    if not str(resolved).startswith(str(settings.data_dir.resolve())):
+        raise HTTPException(status_code=403, detail="Access denied")
+    return FileResponse(path=str(resolved), media_type="image/jpeg")
 
 
 @router.post("/api/maintenance/cleanup", response_model=CleanupResponse, tags=["Maintenance"])

@@ -1,0 +1,339 @@
+{% extends "layout.html" %}
+{% block title %}First-Time Setup Wizard — Instagram Content Migration{% endblock %}
+
+{% block content %}
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <div>
+        <h2 class="section-title">First-Time Setup Wizard (Step {{ current_step }} of 9)</h2>
+        <div class="text-xs muted">Guided mobile-friendly onboarding. Progress is saved automatically in SQLite. Secrets are encrypted at rest and never displayed.</div>
+      </div>
+      {% if setup.setup_completed %}
+      <span class="badge badge-published">SETUP COMPLETED</span>
+      {% else %}
+      <span class="badge badge-needs_review">IN PROGRESS</span>
+      {% endif %}
+    </div>
+
+    {% set done_count = setup.steps | selectattr('done') | list | length %}
+    {% set pct = ((done_count / 9) * 100) | round(0) | int %}
+    <div class="progress-wrap">
+      <div class="progress-head">
+        <span>{{ done_count }} of 9 checks ready</span>
+        <strong>{{ pct }}%</strong>
+      </div>
+      <div class="progress-bar">
+        <div class="progress-fill" style="width: {{ pct }}%"></div>
+      </div>
+    </div>
+
+    <div class="wizard-stepper" role="navigation" aria-label="Setup steps">
+      {% for st in setup.steps %}
+      <a
+        href="/setup?step={{ st.number }}"
+        class="wizard-pill {% if st.number == current_step %}current{% elif st.done %}done{% endif %}"
+        onclick="persistWizardStep({{ st.number }})"
+      >
+        <span class="wizard-num">{{ '✓' if st.done and st.number != current_step else st.number }}</span>
+        <span class="wizard-pill-label">{{ st.title }}</span>
+      </a>
+      {% endfor %}
+    </div>
+  </section>
+
+  <!-- Active Step Panel -->
+  <section class="card stack-md">
+    {% set active_step = setup.steps[current_step - 1] %}
+    <div class="row-between wrap gap-sm">
+      <div>
+        <span class="text-xs muted">Step {{ active_step.number }} of 9</span>
+        <h3 class="section-title">{{ active_step.title }}</h3>
+      </div>
+      <span class="tag {% if active_step.scope == 'docker_env' %}tag-warning{% else %}tag-info{% endif %}">
+        {% if active_step.scope == 'docker_env' %}Managed in Docker .env / Coolify
+        {% elif active_step.scope == 'diagnostic' %}Live System Diagnostic
+        {% else %}Saved via Dashboard{% endif %}
+      </span>
+    </div>
+    <p class="text-sm muted" style="margin: 0;">{{ active_step.summary }}</p>
+
+    <hr class="divider" />
+
+    {% if current_step == 1 %}
+    <div class="stack-md">
+      <p class="text-sm">You are signed in as administrator <strong>{{ user }}</strong>. Dashboard login credentials, CSRF/session signing, internal n8n API token, and the optional Fernet encryption key are configured through Docker / Coolify environment variables:</p>
+      <ul class="checklist text-sm">
+        <li><code>DASHBOARD_ADMIN_USERNAME</code> &amp; <code>DASHBOARD_ADMIN_PASSWORD</code> (supports plaintext or portable <code>scrypt$</code> hash)</li>
+        <li><code>DASHBOARD_SESSION_SECRET</code> &amp; optional <code>CREDENTIALS_ENCRYPTION_KEY</code></li>
+        <li><code>INTERNAL_API_TOKEN</code> (shared privately between n8n and the Python worker)</li>
+        <li><code>DASHBOARD_PUBLIC_URL</code> (enables clickable mobile links inside Telegram alerts)</li>
+      </ul>
+      <div class="alert alert-subtle text-sm">
+        Automatic publishing starts <strong>disabled by default</strong> and will remain off until you explicitly approve it in Step 9.
+      </div>
+    </div>
+
+    {% elif current_step == 2 %}
+    <div class="stack-md">
+      <form class="grid-2" onsubmit="saveSourceAccount(event)">
+        <label class="field">
+          <span>Source Instagram Username or Profile URL</span>
+          <input type="text" id="source-input" value="{{ source_account.profile_url or source_account.username or source_username }}" placeholder="@old_account or https://www.instagram.com/old_account/" required />
+        </label>
+        <label class="field">
+          <span>Acquisition Mode</span>
+          <select id="source-provider">
+            <option value="export" {% if source_account.provider == 'export' %}selected{% endif %}>Official Instagram Data Export ZIP (Recommended)</option>
+            <option value="instaloader" {% if source_account.provider == 'instaloader' %}selected{% endif %}>Authorized Public Discovery (Instaloader)</option>
+          </select>
+        </label>
+        <div class="full-span btn-group wrap">
+          <button type="submit" class="btn btn-primary btn-touch">Save Source Account</button>
+          <button type="button" class="btn btn-secondary btn-touch" onclick="discoverSourceContent()">Discover Videos Now (Lazy)</button>
+        </div>
+        <input type="checkbox" id="discover-download-now" hidden />
+      </form>
+      <hr class="divider" />
+      <form onsubmit="submitUploadImport(event)" class="stack-sm">
+        <div class="font-medium text-sm">Or Upload an Official Instagram Data Export (.zip)</div>
+        <input type="hidden" id="upload-source-account" value="{{ source_account.username or source_username }}" />
+        <input type="file" id="upload-zip-file" accept=".zip" required />
+        <button type="submit" class="btn btn-secondary btn-touch">Upload &amp; Import Export ZIP</button>
+      </form>
+      <div class="text-xs muted">Currently discovered in queue: <strong>{{ stats.total_discovered }}</strong> video(s).</div>
+    </div>
+
+    {% elif current_step == 3 %}
+    <form class="stack-md" onsubmit="saveWizardDestinationMeta(event)">
+      <p class="text-sm muted">Identify the destination Instagram account that will receive your migrated videos.</p>
+      <div class="grid-2">
+        <label class="field">
+          <span>Destination Instagram Username</span>
+          <input type="text" id="wiz-dest-username" value="{{ destination_account.username or destination_username }}" placeholder="@new_account" />
+        </label>
+        <label class="field">
+          <span>Destination Account / Profile Identifier (if known)</span>
+          <input type="text" id="wiz-dest-id" value="{{ destination_account.account_identifier or '' }}" placeholder="Upload-Post profile or Meta IG Business ID" />
+        </label>
+      </div>
+      <input type="hidden" id="wiz-dest-provider-current" value="{{ destination_account.provider }}" />
+      <button type="submit" class="btn btn-primary btn-touch">Save Destination Account</button>
+    </form>
+
+    {% elif current_step == 4 %}
+    <form class="stack-md" onsubmit="connectDestinationAccount(event)">
+      <input type="hidden" id="dest-username" value="{{ destination_account.username or destination_username }}" />
+      <label class="field">
+        <span>Select Publishing Provider</span>
+        <select id="dest-provider" onchange="toggleProviderFields()">
+          <option value="upload_post" {% if destination_account.provider == 'upload_post' %}selected{% endif %}>Upload-Post (Automated · No Own Meta App · Business/Creator)</option>
+          <option value="official_api" {% if destination_account.provider == 'official_api' %}selected{% endif %}>Official Instagram Content Publishing API (Own Meta App · Business/Creator)</option>
+          <option value="webhook" {% if destination_account.provider == 'webhook' %}selected{% endif %}>Verified HTTPS Webhook Bridge</option>
+          <option value="manual" {% if destination_account.provider == 'manual' %}selected{% endif %}>Manual Publishing &amp; Approval (Works with Personal Accounts)</option>
+          <option value="mock" {% if destination_account.provider == 'mock' %}selected{% endif %}>Mock Publisher (Local Testing Only)</option>
+        </select>
+      </label>
+
+      <div class="provider-fields grid-2" data-provider-group="upload_post">
+        <label class="field">
+          <span>Upload-Post Profile Username</span>
+          <input type="text" id="up-profile" value="{{ destination_account.account_identifier if destination_account.provider == 'upload_post' else '' }}" placeholder="my_upload_post_profile" />
+        </label>
+        <label class="field">
+          <span>Upload-Post API Key (Encrypted at rest)</span>
+          <input type="password" id="up-api-key" autocomplete="new-password" placeholder="Paste API key (blank keeps saved key)" />
+        </label>
+      </div>
+
+      <div class="provider-fields grid-2" data-provider-group="official_api">
+        <label class="field">
+          <span>IG Business / Creator Account ID</span>
+          <input type="text" id="ig-account-id" value="{{ destination_account.account_identifier if destination_account.provider == 'official_api' else '' }}" placeholder="17841400000000000" />
+        </label>
+        <label class="field">
+          <span>Graph API Access Token (Encrypted at rest)</span>
+          <input type="password" id="ig-access-token" autocomplete="new-password" placeholder="Paste access token (blank keeps saved token)" />
+        </label>
+      </div>
+
+      <div class="provider-fields stack-sm" data-provider-group="webhook">
+        <div class="grid-2">
+          <label class="field">
+            <span>HTTPS Webhook Publish URL</span>
+            <input type="url" id="wh-url" placeholder="https://bridge.example.com/publish" />
+          </label>
+          <label class="field">
+            <span>Status Polling URL (optional)</span>
+            <input type="url" id="wh-status-url" placeholder="https://bridge.example.com/status/{job_id}" />
+          </label>
+        </div>
+        <label class="field">
+          <span>HMAC Signing Secret (Encrypted at rest)</span>
+          <input type="password" id="wh-secret" autocomplete="new-password" placeholder="Paste signing secret" />
+        </label>
+        <label class="checkbox-field">
+          <input type="checkbox" id="wh-idempotent" />
+          <span>Receiver guarantees idempotency on HTTP 500</span>
+        </label>
+      </div>
+
+      <label class="checkbox-field">
+        <input type="checkbox" id="dest-test-after-save" checked />
+        <span>Test provider connection right after saving</span>
+      </label>
+
+      <div class="btn-group wrap">
+        <button type="submit" class="btn btn-primary btn-touch">Save Provider &amp; Test</button>
+        <button type="button" class="btn btn-secondary btn-touch" onclick="triggerReconnectUrl()">Mobile OAuth Link</button>
+      </div>
+      <div id="reconnect-link-box" class="alert alert-info" hidden>
+        <a id="reconnect-link-anchor" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">Open OAuth Login on Phone ↗</a>
+      </div>
+    </form>
+
+    {% elif current_step == 5 %}
+    <form class="stack-md" onsubmit="saveTelegramSettings(event)">
+      <div class="grid-2">
+        <label class="field">
+          <span>Telegram Bot Token (Encrypted at rest)</span>
+          <input type="password" id="tg-bot-token" autocomplete="new-password" placeholder="{% if telegram.bot_token_configured %}Stored encrypted — leave blank to keep{% else %}123456:ABC-DEF...{% endif %}" />
+        </label>
+        <label class="field">
+          <span>Telegram Chat ID</span>
+          <input type="text" id="tg-chat-id" value="{{ telegram.chat_id }}" placeholder="-1001234567890" />
+        </label>
+      </div>
+      <label class="field">
+        <span>Authorized Admin Telegram User IDs</span>
+        <input type="text" id="tg-admin-ids" value="{{ telegram.authorized_admin_ids }}" placeholder="123456789" />
+      </label>
+      <div class="btn-group wrap">
+        <button type="submit" class="btn btn-primary btn-touch">Save Telegram</button>
+        <button type="button" class="btn btn-secondary btn-touch" onclick="testTelegram()">Send Test Notification</button>
+      </div>
+    </form>
+
+    {% elif current_step == 6 %}
+    <form class="stack-md" onsubmit="submitSchedule(event)">
+      <div class="btn-group wrap">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="setSchedulePreset(12)">Every 12h</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="setSchedulePreset(24)">Every 24h</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="setSchedulePreset(72)">Every 72h</button>
+      </div>
+      <div class="grid-2">
+        <label class="field">
+          <span>Publishing Interval (hours)</span>
+          <input type="number" id="sched-interval" min="1" max="720" value="{{ stats.publishing_interval_hours }}" required />
+        </label>
+        <label class="field">
+          <span>Preferred Time (HH:MM)</span>
+          <input type="time" id="sched-time" value="{{ stats.preferred_publish_time }}" required />
+        </label>
+        <label class="field">
+          <span>Timezone</span>
+          <input type="text" id="sched-tz" value="{{ stats.timezone }}" required />
+        </label>
+        <label class="field">
+          <span>Migration Order</span>
+          <select id="sched-ordering">
+            <option value="oldest_first" {% if stats.migration_ordering == 'oldest_first' %}selected{% endif %}>Oldest first</option>
+            <option value="newest_first" {% if stats.migration_ordering == 'newest_first' %}selected{% endif %}>Newest first</option>
+            <option value="manual" {% if stats.migration_ordering == 'manual' %}selected{% endif %}>Manual order</option>
+          </select>
+        </label>
+      </div>
+      <input type="checkbox" id="sched-auto-publish" {% if stats.auto_publish_enabled %}checked{% endif %} hidden />
+      <button type="submit" class="btn btn-primary btn-touch">Save Schedule</button>
+    </form>
+
+    {% elif current_step == 7 %}
+    <div class="stack-md">
+      <div class="kpi-grid">
+        <div class="kpi">
+          <span class="kpi-label">SQLite WAL</span>
+          <span class="kpi-val text-sm {% if setup.diagnostics.database_ok %}text-success{% else %}text-danger{% endif %}">{{ 'OK' if setup.diagnostics.database_ok else 'ERROR' }}</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">FFmpeg &amp; FFprobe</span>
+          <span class="kpi-val text-sm {% if setup.diagnostics.ffmpeg_ok %}text-success{% else %}text-danger{% endif %}">{{ 'OK' if setup.diagnostics.ffmpeg_ok else 'MISSING' }}</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">VPS Free Disk</span>
+          <span class="kpi-val text-sm {% if setup.diagnostics.disk_ok %}text-success{% else %}text-danger{% endif %}">{{ '%.0f'|format(setup.diagnostics.free_disk_mb) }} MB</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Provider Config</span>
+          <span class="kpi-val text-sm {% if setup.diagnostics.provider_configured %}text-success{% else %}text-warning{% endif %}">{{ 'READY' if setup.diagnostics.provider_configured else 'PENDING' }}</span>
+        </div>
+      </div>
+      <div class="btn-group wrap">
+        <button type="button" class="btn btn-secondary btn-touch" onclick="testSourceAccount()">Test Source</button>
+        <button type="button" class="btn btn-secondary btn-touch" onclick="testDestinationConnection()">Test Destination Auth</button>
+        {% if proxy.enabled %}
+        <button type="button" class="btn btn-secondary btn-touch" onclick="testProxyConnection()">Test Proxy</button>
+        {% endif %}
+        <button type="button" class="btn btn-secondary btn-touch" onclick="testTelegram()">Test Telegram</button>
+      </div>
+    </div>
+
+    {% elif current_step == 8 %}
+    <div class="stack-md">
+      {% if first_record %}
+      <div class="next-video-card">
+        <div class="thumb-box">
+          {% if first_record.has_thumbnail %}
+          <img src="/api/media/{{ first_record.id }}/thumbnail" alt="First video thumbnail" />
+          {% else %}
+          <div class="thumb-placeholder">Lazy Download</div>
+          {% endif %}
+        </div>
+        <div class="stack-sm flex-1">
+          <div>
+            <span class="badge badge-{{ first_record.status|lower }}">{{ first_record.status }}</span>
+            <strong class="mono-sm">{{ first_record.source_shortcode }}</strong>
+          </div>
+          <div class="caption-preview text-sm">{{ first_record.effective_caption or '(No caption)' }}</div>
+          <div class="btn-group wrap">
+            <button type="button" class="btn btn-primary btn-touch" onclick="runDryRun()">Run Dry-Run Validation (Publishes Nothing)</button>
+            <a href="/queue" class="btn btn-secondary btn-touch">Inspect in Queue</a>
+          </div>
+        </div>
+      </div>
+      {% else %}
+      <div class="empty-state">
+        No videos discovered yet. Go back to <a href="/setup?step=2">Step 2</a> to import an Instagram export ZIP or run authorized source discovery.
+      </div>
+      {% endif %}
+    </div>
+
+    {% elif current_step == 9 %}
+    <div class="stack-md">
+      <div class="alert alert-info">
+        <div class="text-sm">
+          <strong>Safety Confirmation:</strong> Nothing will be published automatically unless you check the box below AND activate the n8n scheduled workflow after running the single-video live acceptance test.
+        </div>
+      </div>
+      <label class="checkbox-field">
+        <input type="checkbox" id="wizard-enable-auto" {% if stats.auto_publish_enabled %}checked{% endif %} />
+        <span>I have verified my source, destination, and dry run, and approve enabling automatic publishing for <code>{{ stats.publishing_provider }}</code></span>
+      </label>
+      <div class="btn-group wrap">
+        <button type="button" class="btn btn-primary btn-touch" onclick="completeSetupWizard()">Complete Setup</button>
+        <a href="/" class="btn btn-secondary btn-touch">Go to Overview</a>
+      </div>
+    </div>
+    {% endif %}
+
+    <hr class="divider" />
+    <div class="row-between wrap gap-sm">
+      {% if current_step > 1 %}
+      <a href="/setup?step={{ current_step - 1 }}" class="btn btn-secondary btn-touch" onclick="persistWizardStep({{ current_step - 1 }})">← Previous</a>
+      {% else %}
+      <span></span>
+      {% endif %}
+      {% if current_step < 9 %}
+      <a href="/setup?step={{ current_step + 1 }}" class="btn btn-primary btn-touch" onclick="persistWizardStep({{ current_step + 1 }})">Next Step →</a>
+      {% endif %}
+    </div>
+  </section>
+{% endblock %}

@@ -1,4 +1,4 @@
-"""Queue management, atomic state transitions, single-job locking, and crash recovery."""
+"""Queue management, atomic state transitions, accounts, intervention issues, locking, and crash recovery."""
 
 from __future__ import annotations
 
@@ -8,19 +8,26 @@ import logging
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import asc, case, desc, func, select, text
+from sqlalchemy import asc, case, delete, desc, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.exceptions import ConcurrentExecutionError, MigrationPausedError
 from app.core.logging import sanitize_text
+from app.core.network import sanitize_url_for_logs
 from app.database.session import DatabaseManager
 from app.models.migration import (
+    AccountAuthStatus,
+    AccountConnection,
     ActivityLog,
+    InterventionIssue,
+    IssueCategory,
+    IssueStatus,
     MigrationRecord,
     MigrationStatus,
     SystemState,
+    WebhookCallbackNonce,
     utcnow,
 )
 
@@ -54,9 +61,11 @@ REMAINING_STATUSES = (
     MigrationStatus.PAUSED.value,
 )
 
+AUTOMATED_PROVIDERS = frozenset({"official_api", "upload_post", "webhook", "mock"})
+
 
 class QueueService:
-    """Handles SQLite-backed migration queue operations, locking, and crash recovery."""
+    """Handles SQLite-backed migration queue, accounts, issues, locking, and crash recovery."""
 
     def __init__(
         self,
@@ -68,23 +77,88 @@ class QueueService:
         self.settings = settings
         self._clock = clock_fn
 
+    def _sanitize(self, message: str) -> str:
+        return sanitize_url_for_logs(sanitize_text(message, self.settings.sensitive_values()))
+
     def ensure_system_state(self, session: Session) -> SystemState:
         """Fetch or initialize the singleton SystemState row."""
         state = session.get(SystemState, 1)
         if state is None:
+            now = self._clock()
             state = SystemState(
                 id=1,
                 is_paused=False,
+                active_provider=self.settings.publishing_provider,
                 migration_ordering=self.settings.migration_ordering,
                 publishing_interval_hours=self.settings.publishing_interval_hours,
                 preferred_publish_time=self.settings.preferred_publish_time,
                 timezone=self.settings.tz,
                 auto_publish_enabled=self.settings.auto_publish_enabled,
-                updated_at=utcnow(),
+                setup_completed=False,
+                setup_step=1,
+                proxy_enabled=self.settings.outbound_proxy_enabled,
+                proxy_timeout_seconds=self.settings.outbound_proxy_timeout_seconds,
+                updated_at=now,
             )
             session.add(state)
             session.flush()
         return state
+
+    def ensure_account_connection(self, session: Session, role: str) -> AccountConnection:
+        """Fetch or initialize the persistent source or destination AccountConnection row."""
+        conn = session.scalar(select(AccountConnection).where(AccountConnection.role == role))
+        if conn is not None:
+            return conn
+
+        now = self._clock()
+        if role == "source":
+            handle = self.settings.source_instagram_username.strip().lstrip("@")
+            conn = AccountConnection(
+                role="source",
+                username=handle,
+                profile_url=f"https://www.instagram.com/{handle}/" if handle else None,
+                provider="instaloader" if self.settings.instaloader_enabled else "export",
+                account_identifier=handle or None,
+                auth_status=(
+                    AccountAuthStatus.CONNECTED.value
+                    if handle
+                    else AccountAuthStatus.DISCONNECTED.value
+                ),
+                created_at=now,
+                updated_at=now,
+            )
+        else:
+            state = self.ensure_system_state(session)
+            provider = state.active_provider or self.settings.publishing_provider
+            handle = self.settings.destination_instagram_username.strip().lstrip("@")
+            acct_id = (
+                self.settings.upload_post_profile_username
+                if provider == "upload_post"
+                else self.settings.destination_instagram_account_id
+            ) or handle
+            has_env_auth = (
+                provider in ("manual", "mock")
+                or (provider == "official_api" and bool(self.settings.instagram_access_token and acct_id))
+                or (provider == "upload_post" and bool(self.settings.upload_post_api_key and acct_id))
+                or (provider == "webhook" and bool(self.settings.publishing_webhook_url))
+            )
+            conn = AccountConnection(
+                role="destination",
+                username=handle,
+                profile_url=f"https://www.instagram.com/{handle}/" if handle else None,
+                provider=provider,
+                account_identifier=acct_id or None,
+                auth_status=(
+                    AccountAuthStatus.CONNECTED.value
+                    if has_env_auth
+                    else AccountAuthStatus.DISCONNECTED.value
+                ),
+                created_at=now,
+                updated_at=now,
+            )
+        session.add(conn)
+        session.flush()
+        return conn
 
     def log_activity(
         self,
@@ -96,9 +170,9 @@ class QueueService:
         migration_id: Optional[int] = None,
         details: Optional[dict[str, Any]] = None,
     ) -> ActivityLog:
-        safe_msg = sanitize_text(message, self.settings.sensitive_values())
+        safe_msg = self._sanitize(message)
         safe_details = (
-            sanitize_text(json.dumps(details, default=str), self.settings.sensitive_values())
+            self._sanitize(json.dumps(details, default=str))
             if details
             else None
         )
@@ -108,16 +182,149 @@ class QueueService:
             migration_id=migration_id,
             message=safe_msg,
             details_json=safe_details,
-            created_at=utcnow(),
+            created_at=self._clock(),
         )
         session.add(entry)
         return entry
 
+    # --- Action Required (Manual Intervention Issues) ---
+
+    def open_issue(
+        self,
+        session: Session,
+        *,
+        category: IssueCategory,
+        affected_account: str,
+        summary: str,
+        detail: str,
+        recommended_resolution: str,
+        migration_id: Optional[int] = None,
+        action_options: Optional[list[str]] = None,
+    ) -> InterventionIssue:
+        """Create or update an open Action Required issue (deduplicated per category + migration)."""
+        stmt = select(InterventionIssue).where(
+            InterventionIssue.status == IssueStatus.OPEN.value,
+            InterventionIssue.category == category.value,
+        )
+        if migration_id is not None:
+            stmt = stmt.where(InterventionIssue.migration_id == migration_id)
+        else:
+            stmt = stmt.where(
+                InterventionIssue.migration_id.is_(None),
+                InterventionIssue.affected_account == affected_account,
+            )
+
+        existing = session.scalar(stmt)
+        now = self._clock()
+        safe_detail = self._sanitize(detail)
+        safe_summary = self._sanitize(summary)[:250]
+        options_json = json.dumps(action_options or [])
+
+        if existing is not None:
+            existing.summary = safe_summary
+            existing.detail = safe_detail
+            existing.recommended_resolution = recommended_resolution
+            existing.action_options_json = options_json
+            existing.updated_at = now
+            session.flush()
+            return existing
+
+        issue = InterventionIssue(
+            category=category.value,
+            status=IssueStatus.OPEN.value,
+            affected_account=affected_account,
+            migration_id=migration_id,
+            summary=safe_summary,
+            detail=safe_detail,
+            recommended_resolution=recommended_resolution,
+            action_options_json=options_json,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(issue)
+        session.flush()
+        return issue
+
+    def resolve_issue(
+        self,
+        session: Session,
+        issue_id: int,
+        *,
+        new_status: IssueStatus = IssueStatus.RESOLVED,
+        actor: str = "administrator",
+        note: Optional[str] = None,
+    ) -> InterventionIssue:
+        issue = session.get(InterventionIssue, issue_id)
+        if issue is None:
+            raise KeyError(f"Intervention issue #{issue_id} not found")
+        now = self._clock()
+        issue.status = new_status.value
+        issue.resolved_at = now
+        issue.resolved_by = actor
+        if note:
+            issue.detail = f"{issue.detail}\n[{actor}]: {self._sanitize(note)}"
+        issue.updated_at = now
+        self.log_activity(
+            session,
+            level="INFO",
+            event_type="ISSUE_RESOLVED",
+            migration_id=issue.migration_id,
+            message=f"Issue #{issue.id} ({issue.category}) marked {new_status.value} by {actor}.",
+        )
+        session.flush()
+        return issue
+
+    def resolve_open_issues(
+        self,
+        session: Session,
+        *,
+        categories: Optional[tuple[str, ...]] = None,
+        migration_id: Optional[int] = None,
+        actor: str = "system",
+    ) -> int:
+        """Auto-resolve matching OPEN issues once their underlying condition is fixed."""
+        stmt = select(InterventionIssue).where(InterventionIssue.status == IssueStatus.OPEN.value)
+        if categories:
+            stmt = stmt.where(InterventionIssue.category.in_(categories))
+        if migration_id is not None:
+            stmt = stmt.where(InterventionIssue.migration_id == migration_id)
+        issues = list(session.scalars(stmt))
+        now = self._clock()
+        for issue in issues:
+            issue.status = IssueStatus.RESOLVED.value
+            issue.resolved_at = now
+            issue.resolved_by = actor
+            issue.updated_at = now
+        return len(issues)
+
+    # --- Webhook Callback Replay Protection ---
+
+    def claim_webhook_nonce(self, session: Session, nonce: str) -> bool:
+        """Atomically record a callback nonce; returns False if already seen (replay)."""
+        now = self._clock()
+        cutoff = now - timedelta(hours=24)
+        session.execute(
+            delete(WebhookCallbackNonce).where(WebhookCallbackNonce.received_at < cutoff)
+        )
+        existing = session.get(WebhookCallbackNonce, nonce)
+        if existing is not None:
+            return False
+        try:
+            with session.begin_nested():
+                session.add(WebhookCallbackNonce(nonce=nonce, received_at=now))
+                session.flush()
+            return True
+        except IntegrityError:
+            return False
+
+    # --- Crash Recovery ---
+
     def recover_after_crash(self) -> dict[str, int]:
         """Recover records interrupted by a previous unexpected worker shutdown.
 
-        - UPLOADING or VERIFYING -> NEEDS_REVIEW (publication may have succeeded; never re-upload automatically!)
-        - DOWNLOADING or VALIDATING -> PENDING/DOWNLOADED safely so they can be processed cleanly
+        - UPLOADING or VERIFYING (without pending webhook callback) -> NEEDS_REVIEW + open issue
+          (publication may have succeeded; NEVER auto-upload again!)
+        - DOWNLOADING or VALIDATING -> DOWNLOADED/PENDING safely
         - Clears stale active_migration_id lock in SystemState.
         """
         recovered_review = 0
@@ -125,6 +332,8 @@ class QueueService:
 
         with self.db.session_scope() as session:
             state = self.ensure_system_state(session)
+            self.ensure_account_connection(session, "source")
+            self.ensure_account_connection(session, "destination")
 
             # 1. Records that might have been published during crash -> NEEDS_REVIEW
             uncertain_rows = list(
@@ -137,6 +346,13 @@ class QueueService:
                 )
             )
             for rec in uncertain_rows:
+                # Preserve legitimately waiting async webhook callbacks in VERIFYING so callbacks still land
+                if (
+                    rec.status == MigrationStatus.VERIFYING.value
+                    and rec.external_job_id
+                    and rec.external_job_status in ("SUBMITTED", "PROCESSING")
+                ):
+                    continue
                 prev = rec.status
                 rec.status = MigrationStatus.NEEDS_REVIEW.value
                 rec.last_error_code = "CRASH_RECOVERY_UNCERTAIN"
@@ -145,7 +361,20 @@ class QueueService:
                     "Verify whether the video was already published on the destination account "
                     "and reconcile manually before re-attempting."
                 )
-                rec.updated_at = utcnow()
+                rec.updated_at = self._clock()
+                self.open_issue(
+                    session,
+                    category=IssueCategory.UNCERTAIN_PUBLICATION,
+                    affected_account=rec.source_account,
+                    migration_id=rec.id,
+                    summary=f"Uncertain publication after restart (#{rec.id} {rec.source_shortcode})",
+                    detail=rec.last_error,
+                    recommended_resolution=(
+                        "Check your destination Instagram profile. If the video is live, mark Published; "
+                        "otherwise requeue or skip."
+                    ),
+                    action_options=["reconcile_published", "reconcile_requeue", "skip"],
+                )
                 self.log_activity(
                     session,
                     level="WARNING",
@@ -173,7 +402,7 @@ class QueueService:
                     else MigrationStatus.PENDING.value
                 )
                 rec.last_error = f"Recovered from worker restart during {prev}."
-                rec.updated_at = utcnow()
+                rec.updated_at = self._clock()
                 self.log_activity(
                     session,
                     level="INFO",
@@ -188,7 +417,7 @@ class QueueService:
                 stale_id = state.active_migration_id
                 state.active_migration_id = None
                 state.active_started_at = None
-                state.updated_at = utcnow()
+                state.updated_at = self._clock()
                 self.log_activity(
                     session,
                     level="WARNING",
@@ -201,6 +430,8 @@ class QueueService:
             "needs_review": recovered_review,
             "requeued": recovered_requeued,
         }
+
+    # --- Queue Operations ---
 
     def add_record_if_unique(
         self,
@@ -215,13 +446,12 @@ class QueueService:
         media_sha256: Optional[str],
         media_size: Optional[int],
         video_duration: Optional[float] = None,
+        remote_media_url: Optional[str] = None,
+        thumbnail_path: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None,
         initial_status: MigrationStatus = MigrationStatus.DOWNLOADED,
     ) -> tuple[Optional[MigrationRecord], bool]:
-        """Insert a migration record if neither (source_account, source_shortcode) nor media_sha256 exists.
-
-        Returns (record, created_bool).
-        """
+        """Insert a migration record if neither (source_account, source_shortcode) nor media_sha256 exists."""
         existing_shortcode = session.scalar(
             select(MigrationRecord).where(
                 MigrationRecord.source_account == source_account,
@@ -229,6 +459,14 @@ class QueueService:
             )
         )
         if existing_shortcode is not None:
+            # Refresh remote_media_url if newly discovered for a still-PENDING record
+            if (
+                remote_media_url
+                and not existing_shortcode.local_media_path
+                and existing_shortcode.status == MigrationStatus.PENDING.value
+            ):
+                existing_shortcode.remote_media_url = remote_media_url
+                existing_shortcode.updated_at = self._clock()
             return existing_shortcode, False
 
         if media_sha256:
@@ -238,7 +476,7 @@ class QueueService:
             if existing_hash is not None:
                 return existing_hash, False
 
-        now = utcnow()
+        now = self._clock()
         record = MigrationRecord(
             source_account=source_account,
             source_shortcode=source_shortcode,
@@ -246,6 +484,8 @@ class QueueService:
             original_caption=original_caption,
             original_published_at=original_published_at,
             local_media_path=local_media_path,
+            remote_media_url=remote_media_url,
+            thumbnail_path=thumbnail_path,
             media_sha256=media_sha256,
             media_size=media_size,
             video_duration=video_duration,
@@ -259,7 +499,6 @@ class QueueService:
             with session.begin_nested():
                 session.add(record)
                 session.flush()
-            # Reset completion_notified flag when new content arrives
             state = self.ensure_system_state(session)
             state.completion_notified = False
             return record, True
@@ -281,7 +520,6 @@ class QueueService:
                 asc(MigrationRecord.original_published_at),
                 asc(MigrationRecord.id),
             ]
-        # Default: oldest_first
         return [
             case((MigrationRecord.original_published_at.is_(None), 1), else_=0),
             asc(MigrationRecord.original_published_at),
@@ -319,11 +557,7 @@ class QueueService:
         migration_id: Optional[int] = None,
         allow_when_paused: bool = False,
     ) -> Optional[int]:
-        """Atomically claim the next eligible migration job using an IMMEDIATE SQLite lock.
-
-        Ensures strictly one active publishing job can run at a time even under
-        concurrent API or n8n calls.
-        """
+        """Atomically claim the next eligible migration job using an IMMEDIATE SQLite lock."""
         session = self.db.session_factory()
         try:
             session.execute(text("BEGIN IMMEDIATE"))
@@ -347,12 +581,16 @@ class QueueService:
                 session.commit()
                 return None
 
-            now = utcnow()
+            now = self._clock()
             state.active_migration_id = record.id
             state.active_started_at = now
             state.updated_at = now
 
-            record.status = MigrationStatus.VALIDATING.value
+            record.status = (
+                MigrationStatus.DOWNLOADING.value
+                if not record.local_media_path
+                else MigrationStatus.VALIDATING.value
+            )
             record.updated_at = now
             session.commit()
             return record.id
@@ -370,7 +608,7 @@ class QueueService:
             if migration_id is None or state.active_migration_id == migration_id:
                 state.active_migration_id = None
                 state.active_started_at = None
-                state.updated_at = utcnow()
+                state.updated_at = self._clock()
 
     def transition_status(
         self,
@@ -384,8 +622,13 @@ class QueueService:
         destination_post_id: Optional[str] = None,
         destination_post_url: Optional[str] = None,
         destination_container_id: Optional[str] = None,
+        external_job_id: Optional[str] = None,
+        external_job_status: Optional[str] = None,
+        external_submitted_at: Optional[datetime] = None,
         processed_media_path: Optional[str] = None,
         local_media_path: Optional[str] = None,
+        thumbnail_path: Optional[str] = None,
+        media_sha256: Optional[str] = None,
         video_duration: Optional[float] = None,
         media_size: Optional[int] = None,
         media_metadata: Optional[dict[str, Any]] = None,
@@ -404,7 +647,7 @@ class QueueService:
                 rec.last_error = None
                 rec.last_error_code = None
             elif last_error is not None:
-                rec.last_error = sanitize_text(last_error, self.settings.sensitive_values())
+                rec.last_error = self._sanitize(last_error)
             if last_error_code is not None:
                 rec.last_error_code = last_error_code
             if destination_post_id is not None:
@@ -413,10 +656,20 @@ class QueueService:
                 rec.destination_post_url = destination_post_url
             if destination_container_id is not None:
                 rec.destination_container_id = destination_container_id
+            if external_job_id is not None:
+                rec.external_job_id = external_job_id
+            if external_job_status is not None:
+                rec.external_job_status = external_job_status
+            if external_submitted_at is not None:
+                rec.external_submitted_at = external_submitted_at
             if processed_media_path is not None:
                 rec.processed_media_path = processed_media_path
             if local_media_path is not None:
                 rec.local_media_path = local_media_path
+            if thumbnail_path is not None:
+                rec.thumbnail_path = thumbnail_path
+            if media_sha256 is not None:
+                rec.media_sha256 = media_sha256
             if video_duration is not None:
                 rec.video_duration = video_duration
             if media_size is not None:
@@ -425,7 +678,7 @@ class QueueService:
                 rec.media_metadata_json = json.dumps(media_metadata)
             if published_at is not None:
                 rec.published_at = published_at
-            rec.updated_at = utcnow()
+            rec.updated_at = self._clock()
             session.flush()
             return rec
 
@@ -437,10 +690,10 @@ class QueueService:
         migration_id: Optional[int] = None,
     ) -> SystemState:
         """Pause global migration publishing atomically and record activity."""
-        safe_reason = sanitize_text(reason, self.settings.sensitive_values())
+        safe_reason = self._sanitize(reason)
         with self.db.session_scope() as session:
             state = self.ensure_system_state(session)
-            now = utcnow()
+            now = self._clock()
             state.is_paused = True
             state.pause_reason = safe_reason
             state.paused_at = now
@@ -458,10 +711,10 @@ class QueueService:
             return state
 
     def resume_system(self, *, actor: str = "administrator") -> SystemState:
-        """Resume global migration publishing and unpause PAUSED records back to READY/DOWNLOADED."""
+        """Resume global migration publishing and unpause PAUSED records back to READY/PENDING."""
         with self.db.session_scope() as session:
             state = self.ensure_system_state(session)
-            now = utcnow()
+            now = self._clock()
             state.is_paused = False
             state.pause_reason = None
             state.paused_at = None
@@ -498,10 +751,7 @@ class QueueService:
         remaining: int,
         now_utc: Optional[datetime] = None,
     ) -> tuple[bool, str, Optional[datetime]]:
-        """Evaluate whether a scheduled migration run is due right now based on dashboard settings.
-
-        Returns (is_due, reason, next_scheduled_at_utc).
-        """
+        """Evaluate whether a scheduled migration run is due right now based on dashboard settings."""
         now = now_utc or self._clock()
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
@@ -530,7 +780,6 @@ class QueueService:
         last_pub_local = last_pub.astimezone(tz)
 
         if 24 % interval_hours == 0:
-            # Periodic daily grid anchored to preferred_publish_time in configured timezone
             min_next_local = last_pub_local + timedelta(hours=interval_hours) - timedelta(minutes=15)
             slot = min_next_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
             while slot > min_next_local:
@@ -573,8 +822,15 @@ class QueueService:
             "active_migration_id": state.active_migration_id,
         }
 
-    def compute_statistics(self, session: Session, *, free_disk_mb: float, total_disk_mb: float, disk_low: bool) -> dict[str, Any]:
-        """Aggregate queue metrics, completion percentage, next schedule, and ETA."""
+    def compute_statistics(
+        self,
+        session: Session,
+        *,
+        free_disk_mb: float,
+        total_disk_mb: float,
+        disk_low: bool,
+    ) -> dict[str, Any]:
+        """Aggregate queue metrics, completion percentage, open issues, next schedule, and ETA."""
         state = self.ensure_system_state(session)
 
         rows = session.execute(
@@ -583,6 +839,15 @@ class QueueService:
             )
         ).all()
         counts: dict[str, int] = {status: count for status, count in rows}
+
+        open_issues = int(
+            session.scalar(
+                select(func.count(InterventionIssue.id)).where(
+                    InterventionIssue.status == IssueStatus.OPEN.value
+                )
+            )
+            or 0
+        )
 
         total = sum(counts.values())
         published = counts.get(MigrationStatus.PUBLISHED.value, 0)
@@ -608,6 +873,7 @@ class QueueService:
             base_time = max(next_scheduled, now_utc) if next_scheduled else now_utc
             estimated_completion = base_time + timedelta(hours=interval_hours * max(remaining - 1, 0))
 
+        active_provider = state.active_provider or self.settings.publishing_provider
         return {
             "total_discovered": total,
             "published": published,
@@ -618,12 +884,14 @@ class QueueService:
             "paused_records": paused_records,
             "skipped": skipped,
             "in_progress": in_progress,
+            "open_issues": open_issues,
             "completion_percentage": completion_pct,
             "estimated_completion_at": estimated_completion,
             "free_disk_mb": free_disk_mb,
             "total_disk_mb": total_disk_mb,
             "disk_low": disk_low,
-            "publishing_provider": self.settings.publishing_provider,
+            "publishing_provider": active_provider,
+            "is_automated_provider": active_provider in AUTOMATED_PROVIDERS,
             "auto_publish_enabled": state.auto_publish_enabled,
             "is_paused": state.is_paused,
             "pause_reason": state.pause_reason,
@@ -636,4 +904,7 @@ class QueueService:
             "last_successful_published_at": state.last_successful_published_at,
             "last_error": state.last_error,
             "last_error_at": state.last_error_at,
+            "setup_completed": state.setup_completed,
+            "setup_step": state.setup_step,
+            "proxy_enabled": state.proxy_enabled,
         }

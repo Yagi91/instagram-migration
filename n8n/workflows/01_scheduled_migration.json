@@ -1,4 +1,5 @@
 {
+  "id": "IgMigWf01Sched01",
   "name": "01 - Scheduled Instagram Migration (Dashboard-Driven Schedule)",
   "active": false,
   "settings": {
@@ -13,7 +14,10 @@
       "name": "Schedule Heartbeat (Every 15 Minutes)",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [200, 300],
+      "position": [
+        200,
+        300
+      ],
       "parameters": {
         "rule": {
           "interval": [
@@ -30,7 +34,10 @@
       "name": "Check Live Dashboard Schedule (/api/schedule/due)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [450, 300],
+      "position": [
+        450,
+        300
+      ],
       "parameters": {
         "method": "GET",
         "url": "http://worker:8000/api/schedule/due",
@@ -52,7 +59,10 @@
       "name": "Is Next Video Due Now?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [710, 300],
+      "position": [
+        710,
+        300
+      ],
       "parameters": {
         "conditions": {
           "options": {
@@ -81,7 +91,10 @@
       "name": "Start Next Migration (Async)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [960, 220],
+      "position": [
+        960,
+        220
+      ],
       "parameters": {
         "method": "POST",
         "url": "http://worker:8000/api/migrations/next?async_mode=true",
@@ -106,7 +119,10 @@
       "name": "Wait 10s Before Polling",
       "type": "n8n-nodes-base.wait",
       "typeVersion": 1.1,
-      "position": [1200, 220],
+      "position": [
+        1200,
+        220
+      ],
       "parameters": {
         "amount": 10,
         "unit": "seconds"
@@ -117,7 +133,10 @@
       "name": "Poll Job Status",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1440, 220],
+      "position": [
+        1440,
+        220
+      ],
       "parameters": {
         "method": "GET",
         "url": "=http://worker:8000/api/jobs/{{ $json.id }}",
@@ -139,7 +158,10 @@
       "name": "Job Still Running?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [1680, 220],
+      "position": [
+        1680,
+        220
+      ],
       "parameters": {
         "conditions": {
           "options": {
@@ -174,29 +196,81 @@
   ],
   "connections": {
     "Schedule Heartbeat (Every 15 Minutes)": {
-      "main": [[{ "node": "Check Live Dashboard Schedule (/api/schedule/due)", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Check Live Dashboard Schedule (/api/schedule/due)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Check Live Dashboard Schedule (/api/schedule/due)": {
-      "main": [[{ "node": "Is Next Video Due Now?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Is Next Video Due Now?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Is Next Video Due Now?": {
       "main": [
-        [{ "node": "Start Next Migration (Async)", "type": "main", "index": 0 }],
+        [
+          {
+            "node": "Start Next Migration (Async)",
+            "type": "main",
+            "index": 0
+          }
+        ],
         []
       ]
     },
     "Start Next Migration (Async)": {
-      "main": [[{ "node": "Wait 10s Before Polling", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Wait 10s Before Polling",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Wait 10s Before Polling": {
-      "main": [[{ "node": "Poll Job Status", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Poll Job Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Poll Job Status": {
-      "main": [[{ "node": "Job Still Running?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Job Still Running?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Job Still Running?": {
       "main": [
-        [{ "node": "Wait 10s Before Polling", "type": "main", "index": 0 }],
+        [
+          {
+            "node": "Wait 10s Before Polling",
+            "type": "main",
+            "index": 0
+          }
+        ],
         []
       ]
     }

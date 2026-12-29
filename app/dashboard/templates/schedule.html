@@ -1,0 +1,102 @@
+{% extends "layout.html" %}
+{% block title %}Schedule — Instagram Content Migration{% endblock %}
+
+{% block content %}
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <div>
+        <h2 class="section-title">Migration Schedule &amp; Ordering</h2>
+        <div class="text-xs muted">Changes saved here persist in SQLite and immediately govern the n8n scheduled workflow via <code>GET /api/schedule/due</code>.</div>
+      </div>
+      <div class="btn-group wrap">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="runDryRun()">Dry Run Next</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick="runNextMigration(false)">Run Next Now</button>
+      </div>
+    </div>
+
+    <div class="meta-grid">
+      <div class="meta-item">
+        <span class="meta-label">Live n8n Schedule Status</span>
+        <span class="meta-val">
+          {% if schedule_due.is_due %}
+            <span class="text-success">DUE NOW</span>
+          {% else %}
+            <span>{{ schedule_due.reason }}</span>
+          {% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Next Scheduled Slot</span>
+        <span class="meta-val">
+          {% if schedule_due.next_scheduled_at %}{{ schedule_due.next_scheduled_at.strftime('%Y-%m-%d %H:%M UTC') }}{% else %}None{% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Remaining Queue</span>
+        <span class="meta-val">{{ schedule_due.remaining }} video(s)</span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Estimated Completion</span>
+        <span class="meta-val">
+          {% if stats.estimated_completion_at %}{{ stats.estimated_completion_at.strftime('%Y-%m-%d') }}{% else %}—{% endif %}
+        </span>
+      </div>
+    </div>
+
+    <hr class="divider" />
+
+    <div class="stack-sm">
+      <span class="text-xs font-medium muted">Quick Interval Presets</span>
+      <div class="btn-group wrap">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="setSchedulePreset(12)">Every 12 hours</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="setSchedulePreset(24)">Every 24 hours (Default)</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="setSchedulePreset(48)">Every 48 hours</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="setSchedulePreset(72)">Every 72 hours (Free Tier Friendly)</button>
+      </div>
+    </div>
+
+    <form id="schedule-form" class="stack-md" onsubmit="submitSchedule(event)">
+      <div class="grid-2">
+        <label class="field">
+          <span>Publishing Interval (hours, 1–720)</span>
+          <input type="number" id="sched-interval" min="1" max="720" value="{{ stats.publishing_interval_hours }}" required />
+        </label>
+        <label class="field">
+          <span>Preferred Publication Time (24h HH:MM)</span>
+          <input type="time" id="sched-time" value="{{ stats.preferred_publish_time }}" required />
+        </label>
+        <label class="field">
+          <span>Timezone (IANA)</span>
+          <input type="text" id="sched-tz" list="tz-list" value="{{ stats.timezone }}" required />
+          <datalist id="tz-list">
+            {% for tz in common_timezones %}
+            <option value="{{ tz }}"></option>
+            {% endfor %}
+          </datalist>
+        </label>
+        <label class="field">
+          <span>Queue Ordering</span>
+          <select id="sched-ordering">
+            <option value="oldest_first" {% if stats.migration_ordering == 'oldest_first' %}selected{% endif %}>Oldest first (chronological)</option>
+            <option value="newest_first" {% if stats.migration_ordering == 'newest_first' %}selected{% endif %}>Newest first</option>
+            <option value="manual" {% if stats.migration_ordering == 'manual' %}selected{% endif %}>Manual publication order</option>
+          </select>
+        </label>
+      </div>
+
+      <label class="checkbox-field">
+        <input type="checkbox" id="sched-auto-publish" {% if stats.auto_publish_enabled %}checked{% endif %} />
+        <span>Enable automatic publishing for configured automated provider (off by default for safety)</span>
+      </label>
+
+      <div class="btn-group wrap">
+        <button type="submit" class="btn btn-primary btn-touch">Save Schedule</button>
+        {% if stats.is_paused %}
+        <button type="button" class="btn btn-secondary btn-touch" onclick="resumeMigration()">Resume Automation</button>
+        {% else %}
+        <button type="button" class="btn btn-warning btn-touch" onclick="openPauseModal()">Pause Automation</button>
+        {% endif %}
+      </div>
+    </form>
+  </section>
+{% endblock %}

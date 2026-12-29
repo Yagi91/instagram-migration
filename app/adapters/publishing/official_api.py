@@ -109,6 +109,7 @@ class OfficialInstagramAPIAdapter(PublishingAdapter):
     """
 
     provider_name = "official_api"
+    provider_category = "official"
     requires_manual_approval = False
 
     def __init__(
@@ -117,23 +118,37 @@ class OfficialInstagramAPIAdapter(PublishingAdapter):
         client: Optional[httpx.Client] = None,
         sleep_fn=time.sleep,
         chunk_size: int = UPLOAD_STREAM_CHUNK_BYTES,
+        *,
+        credentials: Optional[dict[str, Any]] = None,
+        proxy_url: Optional[str] = None,
     ) -> None:
         self.settings = settings
         self._external_client = client
         self._sleep = sleep_fn
         self._chunk_size = chunk_size
+        self._creds = credentials or {}
+        self._proxy_url = proxy_url
 
     def _get_client(self) -> httpx.Client:
         if self._external_client is not None:
             return self._external_client
-        return httpx.Client(
-            timeout=httpx.Timeout(connect=15.0, read=120.0, write=300.0, pool=15.0),
-            follow_redirects=False,  # Never silently redirect credentials to another host
+        from app.core.network import build_outbound_client
+
+        return build_outbound_client(
+            proxy_url=self._proxy_url,
+            timeout_seconds=self.settings.outbound_proxy_timeout_seconds,
         )
 
     def _require_credentials(self, destination_account_id: str) -> tuple[str, str]:
-        account_id = destination_account_id or self.settings.destination_instagram_account_id
-        token = self.settings.instagram_access_token
+        account_id = (
+            destination_account_id
+            or str(self._creds.get("account_identifier") or "")
+            or self.settings.destination_instagram_account_id
+        ).strip()
+        token = (
+            str(self._creds.get("access_token") or "")
+            or self.settings.instagram_access_token
+        ).strip()
         if not account_id:
             raise AuthenticationError(
                 "DESTINATION_INSTAGRAM_ACCOUNT_ID is not configured for official API publishing."
@@ -144,6 +159,95 @@ class OfficialInstagramAPIAdapter(PublishingAdapter):
             )
         return account_id, token
 
+    def test_connection(self):
+        """Check Graph API access token validity and destination Instagram account accessibility."""
+        from app.adapters.publishing.base import ConnectionCheckResult
+
+        try:
+            account_id, token = self._require_credentials("")
+        except AuthenticationError as exc:
+            return ConnectionCheckResult(
+                connected=False,
+                auth_status="disconnected",
+                provider=self.provider_name,
+                required_action=str(exc),
+                message=str(exc),
+            )
+
+        url = self._graph_url(account_id)
+        client = self._get_client()
+        close_after = self._external_client is None
+        try:
+            resp = client.get(
+                url,
+                params={"fields": "id,username,account_type"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            if resp.status_code >= 400:
+                try:
+                    self._handle_api_error(resp)
+                except ExpiredAccessTokenError as exc:
+                    return ConnectionCheckResult(
+                        connected=False,
+                        auth_status="expired",
+                        provider=self.provider_name,
+                        account_identifier=account_id,
+                        required_action="Generate a fresh long-lived Instagram access token and save it in Accounts.",
+                        message=str(exc),
+                    )
+                except SecurityChallengeError as exc:
+                    return ConnectionCheckResult(
+                        connected=False,
+                        auth_status="verification_required",
+                        provider=self.provider_name,
+                        account_identifier=account_id,
+                        required_action="Resolve the Instagram verification prompt manually, then re-test connection.",
+                        message=str(exc),
+                    )
+                except AccountRestrictionError as exc:
+                    return ConnectionCheckResult(
+                        connected=False,
+                        auth_status="restricted",
+                        provider=self.provider_name,
+                        account_identifier=account_id,
+                        restrictions=["account_or_permission_restricted"],
+                        required_action="Check Meta App permissions and Instagram Business account status.",
+                        message=str(exc),
+                    )
+                except Exception as exc:
+                    return ConnectionCheckResult(
+                        connected=False,
+                        auth_status="error",
+                        provider=self.provider_name,
+                        account_identifier=account_id,
+                        message=str(exc),
+                    )
+
+            data = resp.json()
+            ig_user = str(data.get("username") or "")
+            acct_type = str(data.get("account_type") or "")
+            return ConnectionCheckResult(
+                connected=True,
+                auth_status="connected",
+                provider=self.provider_name,
+                account_identifier=str(data.get("id") or account_id),
+                username=ig_user or None,
+                message=f"Connected to Instagram Graph API account @{ig_user or account_id}"
+                + (f" ({acct_type})" if acct_type else "")
+                + ".",
+            )
+        except httpx.HTTPError as exc:
+            return ConnectionCheckResult(
+                connected=False,
+                auth_status="error",
+                provider=self.provider_name,
+                account_identifier=account_id,
+                message=f"Network error testing Meta Graph API: {self._sanitize(str(exc))}",
+            )
+        finally:
+            if close_after:
+                client.close()
+
     def _graph_url(self, path: str) -> str:
         base = self.settings.instagram_graph_api_base_url.rstrip("/")
         version = self.settings.instagram_graph_api_version.strip("/")
@@ -152,7 +256,11 @@ class OfficialInstagramAPIAdapter(PublishingAdapter):
         return validate_trusted_meta_url(full_url, allowed_hosts=TRUSTED_META_GRAPH_HOSTS)
 
     def _sanitize(self, message: str) -> str:
-        return sanitize_text(message, self.settings.sensitive_values())
+        from app.core.network import sanitize_url_for_logs
+
+        extra = [str(self._creds.get("access_token") or ""), self._proxy_url or ""]
+        secrets = list(self.settings.sensitive_values()) + [s for s in extra if s and len(s) >= 6]
+        return sanitize_url_for_logs(sanitize_text(message, secrets))
 
     def _handle_api_error(
         self,

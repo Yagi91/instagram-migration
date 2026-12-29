@@ -1,0 +1,126 @@
+{% extends "layout.html" %}
+{% block title %}Settings — Instagram Content Migration{% endblock %}
+
+{% block content %}
+  <!-- Telegram Notifications -->
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <div>
+        <h2 class="section-title">Telegram Notifications</h2>
+        <div class="text-xs muted">Alerts include direct mobile links to Action Required &amp; Queue. Bot token is stored encrypted and never displayed.</div>
+      </div>
+      <span class="badge {% if telegram.configured %}badge-published{% else %}badge-needs_review{% endif %}">
+        {{ 'CONFIGURED (' + telegram.source|upper + ')' if telegram.configured else 'UNCONFIGURED' }}
+      </span>
+    </div>
+
+    <form id="telegram-settings-form" class="stack-md" onsubmit="saveTelegramSettings(event)">
+      <div class="grid-2">
+        <label class="field">
+          <span>Telegram Bot Token (Encrypted at rest)</span>
+          <input
+            type="password"
+            id="tg-bot-token"
+            autocomplete="new-password"
+            placeholder="{% if telegram.bot_token_configured %}Stored encrypted — leave blank to keep{% else %}123456:ABC-DEF...{% endif %}"
+          />
+        </label>
+        <label class="field">
+          <span>Telegram Chat ID</span>
+          <input type="text" id="tg-chat-id" value="{{ telegram.chat_id }}" placeholder="-1001234567890 or 123456789" />
+        </label>
+      </div>
+      <label class="field">
+        <span>Authorized Admin Telegram User IDs (comma-separated)</span>
+        <input type="text" id="tg-admin-ids" value="{{ telegram.authorized_admin_ids }}" placeholder="123456789" />
+      </label>
+      <div class="btn-group wrap">
+        <button type="submit" class="btn btn-primary btn-touch">Save Telegram Settings</button>
+        <button type="button" class="btn btn-secondary btn-touch" onclick="testTelegram()">Send Test Alert</button>
+        {% if telegram.bot_token_configured %}
+        <button type="button" class="btn btn-ghost btn-touch" onclick="clearTelegramToken()">Clear Stored Token</button>
+        {% endif %}
+      </div>
+    </form>
+  </section>
+
+  <!-- Optional Outbound HTTP/HTTPS Proxy -->
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <div>
+        <h2 class="section-title">Optional Outbound HTTP/HTTPS Proxy</h2>
+        <div class="text-xs muted">Disabled by default. Standard explicit network routing only — no IP rotation or fingerprint spoofing.</div>
+      </div>
+      <span class="badge {% if proxy.enabled %}badge-published{% else %}{% endif %}">
+        {{ 'ENABLED' if proxy.enabled else 'DISABLED (DIRECT)' }}
+      </span>
+    </div>
+
+    {% if proxy.proxy_masked %}
+    <div class="text-sm">
+      <strong>Stored Proxy Route:</strong> <code>{{ proxy.proxy_masked }}</code>
+    </div>
+    {% endif %}
+
+    <form id="proxy-settings-form" class="stack-md" onsubmit="saveProxySettings(event)">
+      <label class="checkbox-field">
+        <input type="checkbox" id="proxy-enabled" {% if proxy.enabled %}checked{% endif %} />
+        <span>Route outbound API and source discovery requests through the configured HTTP/HTTPS proxy</span>
+      </label>
+      <div class="grid-2">
+        <label class="field">
+          <span>Proxy URL (supports optional http://user:pass@host:port — encrypted at rest)</span>
+          <input
+            type="password"
+            id="proxy-url"
+            autocomplete="new-password"
+            placeholder="{% if proxy.proxy_configured %}Stored encrypted — leave blank to keep{% else %}http://proxy.example.net:8080{% endif %}"
+          />
+        </label>
+        <label class="field">
+          <span>Connection Timeout (seconds, 5–300)</span>
+          <input type="number" id="proxy-timeout" min="5" max="300" step="1" value="{{ proxy.timeout_seconds|int }}" />
+        </label>
+      </div>
+      <div class="btn-group wrap">
+        <button type="submit" class="btn btn-primary btn-touch">Save Proxy Settings</button>
+        <button type="button" class="btn btn-secondary btn-touch" onclick="testProxyConnection()">Test Proxy Connection</button>
+        {% if proxy.proxy_configured %}
+        <button type="button" class="btn btn-ghost btn-touch" onclick="clearProxyUrl()">Clear Stored Proxy</button>
+        {% endif %}
+      </div>
+    </form>
+  </section>
+
+  <!-- Configuration Scope Reference & Wizard -->
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <div>
+        <h2 class="section-title">Configuration Scope (Dashboard vs Docker .env)</h2>
+        <div class="text-xs muted">Transparent map of which settings update live in the dashboard vs require Coolify / Docker environment variables.</div>
+      </div>
+      <a href="/setup" class="btn btn-primary btn-sm">Open Setup Wizard</a>
+    </div>
+
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Setting</th>
+            <th>Managed In</th>
+            <th>Current State</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in env_summary %}
+          <tr>
+            <td class="font-medium">{{ row.name }}</td>
+            <td><span class="tag">{{ row.scope }}</span></td>
+            <td class="text-sm muted">{{ row.value }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+{% endblock %}

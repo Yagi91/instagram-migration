@@ -1,0 +1,321 @@
+{% extends "layout.html" %}
+{% block title %}Accounts &amp; Providers — Instagram Content Migration{% endblock %}
+
+{% block content %}
+  <!-- Source Account -->
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <div>
+        <h2 class="section-title">Source Instagram Account</h2>
+        <div class="text-xs muted">Read-only source content inventory. The worker never deletes or modifies your source account.</div>
+      </div>
+      <span class="badge badge-auth-{{ source_account.auth_status }}">{{ source_account.auth_status|upper }}</span>
+    </div>
+
+    <div class="meta-grid">
+      <div class="meta-item">
+        <span class="meta-label">Source Username</span>
+        <span class="meta-val">
+          {% if source_account.username %}
+            @{{ source_account.username }}
+            {% if source_account.profile_url %}
+              · <a href="{{ source_account.profile_url }}" target="_blank" rel="noopener noreferrer" class="link-xs">Profile ↗</a>
+            {% endif %}
+          {% else %}Not configured{% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Acquisition Method</span>
+        <span class="meta-val">{{ source_account.provider }}</span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Last Successful Discovery</span>
+        <span class="meta-val">
+          {% if source_account.last_discovery_at %}{{ source_account.last_discovery_at.strftime('%Y-%m-%d %H:%M UTC') }}{% else %}Never{% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Inventory Progress</span>
+        <span class="meta-val">
+          {{ source_account.total_discovered }} discovered · {{ source_account.already_migrated }} migrated · {{ source_account.remaining }} remaining · {{ source_account.failed_acquisitions }} failed
+        </span>
+      </div>
+    </div>
+
+    {% if source_account.last_error %}
+    <div class="alert alert-warning">
+      <div class="text-sm"><strong>Source Notice:</strong> {{ source_account.last_error }}</div>
+    </div>
+    {% endif %}
+
+    <form id="source-account-form" class="grid-2" onsubmit="saveSourceAccount(event)">
+      <label class="field">
+        <span>Instagram Username or Profile URL</span>
+        <input
+          type="text"
+          id="source-input"
+          value="{{ source_account.profile_url or source_account.username or source_username }}"
+          placeholder="@old_account or https://www.instagram.com/old_account/"
+          required
+        />
+      </label>
+      <label class="field">
+        <span>Preferred Content Source Mode</span>
+        <select id="source-provider">
+          <option value="export" {% if source_account.provider == 'export' %}selected{% endif %}>Official Instagram Data Export ZIP (Most Reliable)</option>
+          <option value="instaloader" {% if source_account.provider == 'instaloader' %}selected{% endif %}>Authorized Public Discovery (Instaloader)</option>
+        </select>
+      </label>
+      <div class="full-span btn-group wrap">
+        <button type="submit" class="btn btn-primary btn-touch">Save Source Account</button>
+        <button type="button" class="btn btn-secondary btn-touch" onclick="testSourceAccount()">Test Accessibility</button>
+        <button type="button" class="btn btn-secondary btn-touch" onclick="discoverSourceContent()">Discover New Videos</button>
+        <button type="button" class="btn btn-ghost btn-touch" onclick="openModal('import-modal')">Upload Export ZIP</button>
+      </div>
+      <label class="checkbox-field full-span">
+        <input type="checkbox" id="discover-download-now" />
+        <span>Download video files immediately during discovery (leave unchecked for lazy on-demand download — saves VPS disk)</span>
+      </label>
+    </form>
+  </section>
+
+  <!-- Destination Account & Provider Credentials -->
+  <section class="card stack-md">
+    <div class="row-between wrap gap-sm">
+      <div>
+        <h2 class="section-title">Destination Account &amp; Publishing Provider</h2>
+        <div class="text-xs muted">Credentials are encrypted at rest (Fernet AES-128-CBC + HMAC) and never returned to the browser.</div>
+      </div>
+      <span class="badge badge-auth-{{ destination_account.auth_status }}">{{ destination_account.auth_status|upper }}</span>
+    </div>
+
+    <div class="meta-grid">
+      <div class="meta-item">
+        <span class="meta-label">Active Provider</span>
+        <span class="meta-val"><code>{{ destination_account.provider }}</code></span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Destination Account</span>
+        <span class="meta-val">
+          {% if destination_account.username %}@{{ destination_account.username }}{% endif %}
+          {% if destination_account.account_identifier %} ({{ destination_account.account_identifier }}){% endif %}
+          {% if not destination_account.username and not destination_account.account_identifier %}Not configured{% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Stored Credentials</span>
+        <span class="meta-val">
+          {% if destination_account.has_credentials %}
+            <span class="text-success">Encrypted &amp; persisted</span>
+          {% else %}
+            <span class="text-warning">Not stored yet</span>
+          {% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Last Connected</span>
+        <span class="meta-val">
+          {% if destination_account.last_connected_at %}{{ destination_account.last_connected_at.strftime('%Y-%m-%d %H:%M UTC') }}{% else %}Never tested{% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Credential Expiration</span>
+        <span class="meta-val">
+          {% if destination_account.credential_expires_at %}{{ destination_account.credential_expires_at.strftime('%Y-%m-%d %H:%M UTC') }}{% else %}Not reported{% endif %}
+        </span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Restrictions / Action</span>
+        <span class="meta-val">
+          {% if destination_account.restrictions %}{{ destination_account.restrictions|join(', ') }}{% else %}None{% endif %}
+        </span>
+      </div>
+    </div>
+
+    {% if destination_account.last_error or destination_account.required_action %}
+    <div class="alert alert-warning">
+      <div class="stack-sm">
+        {% if destination_account.last_error %}<div class="text-sm"><strong>Last Auth Error:</strong> {{ destination_account.last_error }}</div>{% endif %}
+        {% if destination_account.required_action %}<div class="text-sm"><strong>Required Action:</strong> {{ destination_account.required_action }}</div>{% endif %}
+      </div>
+    </div>
+    {% endif %}
+
+    <div class="btn-group wrap">
+      <button type="button" class="btn btn-secondary btn-touch" onclick="testDestinationConnection()">Test Connection</button>
+      <button type="button" class="btn btn-primary btn-touch" onclick="triggerReconnectUrl()">Reconnect Account (Mobile OAuth)</button>
+      <button type="button" class="btn btn-danger-outline btn-touch" onclick="disconnectDestination()">Disconnect &amp; Wipe Credentials</button>
+    </div>
+
+    <div id="reconnect-link-box" class="alert alert-info" hidden>
+      <div class="stack-sm">
+        <strong>Mobile OAuth Reconnect Link Ready</strong>
+        <a id="reconnect-link-anchor" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">Open Provider Login in Browser ↗</a>
+      </div>
+    </div>
+
+    <hr class="divider" />
+
+    <form id="destination-connect-form" class="stack-md" onsubmit="connectDestinationAccount(event)">
+      <div class="grid-2">
+        <label class="field">
+          <span>Publishing Provider</span>
+          <select id="dest-provider" onchange="toggleProviderFields()">
+            <option value="upload_post" {% if destination_account.provider == 'upload_post' %}selected{% endif %}>Upload-Post (Automated · No Own Meta App)</option>
+            <option value="official_api" {% if destination_account.provider == 'official_api' %}selected{% endif %}>Official Instagram Content Publishing API</option>
+            <option value="webhook" {% if destination_account.provider == 'webhook' %}selected{% endif %}>Verified HTTPS Webhook Bridge</option>
+            <option value="manual" {% if destination_account.provider == 'manual' %}selected{% endif %}>Manual Publishing &amp; Approval (Semi-Automated Fallback)</option>
+            <option value="mock" {% if destination_account.provider == 'mock' %}selected{% endif %}>Mock Publisher (Testing Only)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Destination Instagram Handle (Display)</span>
+          <input type="text" id="dest-username" value="{{ destination_account.username or destination_username }}" placeholder="@new_account" />
+        </label>
+      </div>
+
+      <!-- Upload-Post Fields -->
+      <div class="provider-fields grid-2" data-provider-group="upload_post">
+        <label class="field">
+          <span>Upload-Post Profile Username</span>
+          <input type="text" id="up-profile" value="{{ destination_account.account_identifier if destination_account.provider == 'upload_post' else '' }}" placeholder="my_upload_post_profile" />
+        </label>
+        <label class="field">
+          <span>Upload-Post API Key (Encrypted at rest)</span>
+          <input type="password" id="up-api-key" autocomplete="new-password" placeholder="Leave blank to keep existing encrypted key" />
+        </label>
+      </div>
+
+      <!-- Official Meta API Fields -->
+      <div class="provider-fields grid-2" data-provider-group="official_api">
+        <label class="field">
+          <span>Instagram Business / Creator Account ID</span>
+          <input type="text" id="ig-account-id" value="{{ destination_account.account_identifier if destination_account.provider == 'official_api' else '' }}" placeholder="17841400000000000" />
+        </label>
+        <label class="field">
+          <span>Graph API Access Token (Encrypted at rest)</span>
+          <input type="password" id="ig-access-token" autocomplete="new-password" placeholder="Leave blank to keep existing encrypted token" />
+        </label>
+      </div>
+
+      <!-- Verified Webhook Fields -->
+      <div class="provider-fields stack-md" data-provider-group="webhook">
+        <div class="grid-2">
+          <label class="field">
+            <span>HTTPS Webhook Publish URL</span>
+            <input type="url" id="wh-url" placeholder="https://bridge.example.com/publish" />
+          </label>
+          <label class="field">
+            <span>Optional Status Polling URL</span>
+            <input type="url" id="wh-status-url" placeholder="https://bridge.example.com/status/{job_id}" />
+          </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">
+            <span>HMAC Signing Secret (Encrypted at rest)</span>
+            <input type="password" id="wh-secret" autocomplete="new-password" placeholder="Leave blank to keep existing encrypted secret" />
+          </label>
+          <label class="checkbox-field" style="align-self: end; padding-bottom: 0.5rem;">
+            <input type="checkbox" id="wh-idempotent" />
+            <span>Receiver guarantees idempotent execution on HTTP 500</span>
+          </label>
+        </div>
+      </div>
+
+      <label class="checkbox-field">
+        <input type="checkbox" id="dest-test-after-save" checked />
+        <span>Run live connection health check immediately after saving</span>
+      </label>
+
+      <div class="btn-group wrap">
+        <button type="submit" class="btn btn-primary btn-touch">Save &amp; Connect Provider</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- Honest Publishing Provider Capability Matrix -->
+  <section class="card stack-md">
+    <div>
+      <h2 class="section-title">Publishing Methods &amp; Readiness Matrix</h2>
+      <div class="text-xs muted">Transparent breakdown of automated vs semi-automated providers, Meta Developer App requirements, and Personal account limits.</div>
+    </div>
+
+    <div class="provider-grid">
+      {% for p in providers %}
+      <article class="provider-card {% if p.is_active %}provider-active{% endif %} {% if not p.supported %}provider-unsupported{% endif %}">
+        <div class="row-between wrap gap-sm">
+          <div>
+            <strong>{{ p.name }}</strong>
+            <div class="text-xs muted">{{ p.category }}</div>
+          </div>
+          {% if not p.supported %}
+          <span class="badge badge-failed">UNSUPPORTED</span>
+          {% elif p.is_active and p.configured %}
+          <span class="badge badge-published">ACTIVE · READY</span>
+          {% elif p.is_active %}
+          <span class="badge badge-needs_review">ACTIVE · NEEDS CONFIG</span>
+          {% elif p.configured %}
+          <span class="badge badge-ready">READY</span>
+          {% else %}
+          <span class="badge">NEEDS CONFIG</span>
+          {% endif %}
+        </div>
+        <p class="text-sm" style="margin: 0.5rem 0;">{{ p.summary }}</p>
+        <div class="provider-tags">
+          <span class="tag">{{ 'Automated' if p.automated else 'Semi-Automated' }}</span>
+          <span class="tag">{{ 'Own Meta App Required' if p.requires_own_meta_app else 'No Own Meta App' }}</span>
+          <span class="tag">{{ 'Personal OK' if p.supports_personal_account else 'Business/Creator Only' }}</span>
+          {% if p.supports_mobile_oauth %}<span class="tag tag-info">Mobile OAuth</span>{% endif %}
+        </div>
+        <div class="text-xs muted" style="margin-top: 0.5rem;">{{ p.pricing_note }}</div>
+        {% if p.missing_config %}
+        <div class="text-xs text-warning" style="margin-top: 0.35rem;">
+          Missing: {{ p.missing_config|join(' · ') }}
+        </div>
+        {% endif %}
+      </article>
+      {% endfor %}
+    </div>
+  </section>
+
+  <!-- Import Export Modal -->
+  <div id="import-modal" class="modal-backdrop" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Import Instagram Data Export</h3>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('import-modal')">Close</button>
+      </div>
+      <div class="modal-body stack-md">
+        <form onsubmit="submitUploadImport(event)" class="stack-sm">
+          <div class="font-medium">Upload Instagram Export (.zip)</div>
+          <label class="field">
+            <span>Source Account Handle (optional)</span>
+            <input type="text" id="upload-source-account" value="{{ source_account.username or source_username }}" placeholder="old_account" />
+          </label>
+          <label class="field">
+            <span>ZIP Archive</span>
+            <input type="file" id="upload-zip-file" accept=".zip" required />
+          </label>
+          <button type="submit" class="btn btn-primary btn-touch">Upload &amp; Import ZIP</button>
+        </form>
+        {% if available_imports %}
+        <hr class="divider" />
+        <form onsubmit="submitPathImport(event)" class="stack-sm">
+          <div class="font-medium">Import Staged Folder/ZIP from /data/imports</div>
+          <input type="hidden" id="import-method" value="export" />
+          <input type="hidden" id="import-source-account" value="{{ source_account.username or source_username }}" />
+          <label class="field">
+            <span>Staged File or Folder</span>
+            <select id="import-source-path">
+              {% for name in available_imports %}
+              <option value="/data/imports/{{ name }}">{{ name }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <button type="submit" class="btn btn-secondary btn-touch">Import Selected Path</button>
+        </form>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+{% endblock %}

@@ -1,46 +1,37 @@
-# Instagram Publishing Alternatives Without Meta Developer Registration
+# Instagram Publishing Providers & Alternatives (Honest 2026 Evaluation)
 
-This document evaluates publishing options for administrators who cannot—or prefer not to—register a Meta Developer App and obtain Instagram Content Publishing API credentials.
+This document compares all four categories of Instagram video publishing, clearly separating what works automatically, what requires your own Meta Developer App, what requires a third-party service, and what is unsupported.
 
-## Summary Comparison
+## 1. Provider Comparison Matrix
 
-| Option | Own Meta Dev App Required? | Account Type Required | Automated? | ToS & Account Safety | Honest Limitations |
-| --- | --- | --- | --- | --- | --- |
-| **1. Manual Publishing & Approval (`PUBLISHING_PROVIDER=manual`, default)** | **No** | Personal, Creator, or Business | Semi-automated (prepares video, caption & schedule; human posts) | **100% safe** | Requires opening Instagram manually to upload each staged video and clicking Approve in the dashboard. |
-| **2. Meta Business Suite (Native Free Scheduler)** | **No** | Professional (Business or Creator) | Manual batch scheduling (no public API) | **100% safe** (official Meta tool) | No automation API; you upload validated videos from your VPS/dashboard into Meta Business Suite Planner manually (up to 75 days ahead). |
-| **3. Webhook Bridge (`PUBLISHING_PROVIDER=webhook`) → Pre-Approved SaaS (Buffer, Metricool, Publer, Make/Zapier)** | **No** (uses vendor's approved Meta App) | Professional (Business or Creator) | Automated (via bridge) | **Safe** (uses official API via Meta partner) | Destination account **still** must be Business/Creator; free plans impose queue/post limits (e.g., Buffer Free: 10 queued slots per channel); media leaves your VPS to the bridge/vendor; webhooks/API access on some tools require paid plans. |
-| **4. Self-Hosted Open-Source Schedulers (Postiz, Mixpost)** | **Yes — STILL required** | Business / Creator | Automated once approved | Safe if using official API | Despite being open-source and self-hosted, **every** self-hosted scheduler still requires you to create your own Meta Developer App for Instagram. Also requires 2–4 GB RAM + Postgres/MySQL + Redis. |
-| **5. Unofficial Private APIs (`instagrapi`, `aiograpi`) & Browser Automation (Playwright)** | **No** | Any | Automated (fragile) | **High risk / violates Meta ToS** | Frequent security checkpoints, CAPTCHAs, action blocks, and account bans—especially from VPS datacenter IPs (Netcup/Hetzner/AWS). Intentionally **not** supported in core. See [INSTAGRAPI_ANALYSIS.md](INSTAGRAPI_ANALYSIS.md). |
-
----
-
-## Key Takeaway (Honest Reality in 2026)
-
-There is **no zero-risk, fully unattended, self-hosted way to publish to a Personal Instagram account without Meta Developer registration**:
-- Meta restricts programmatic publishing to **Professional (Business/Creator) accounts** via the official Instagram Content Publishing API.
-- Any compliant third-party service (Buffer, Metricool, Publer, Make, Zapier) avoids *your* Meta Developer registration only by routing through *their* Meta Developer App—which still requires converting your destination Instagram account to a Business/Creator profile and accepting their free-tier caps or subscription cost.
-- Unofficial private API libraries (`instagrapi`) and headless browsers bypass Meta Developer registration at the cost of violating Meta's Terms of Use and exposing a newly created destination account to immediate checkpoints or suspension.
+| Category | Built-In Provider | Own Meta Dev App Required? | Supports Personal IG Account? | External Subscription? | Automation Level | Status in This App |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Third-Party Authorized Publishing** | **`upload_post`** (Upload-Post API) | **No** (uses Upload-Post's Meta-approved OAuth app) | **No** (Business or Creator required by Meta) | Free tier: **10 uploads/month** (no card); paid plans from ~\$16/mo for daily migration | **Fully automated** (direct VPS streaming upload + status polling + mobile OAuth reconnect) | **Implemented & Tested** (`app/adapters/publishing/upload_post.py`) |
+| **Official Supported Publishing** | **`official_api`** (Meta Graph API v27.0) | **Yes** (free Meta Developer App) | **No** (Business or Creator required by Meta) | **None (\$0)** — Meta Graph API has no API fee | **Fully automated** (1 MiB streaming upload to `rupload.facebook.com` + permalink verification) | **Implemented & Tested** (`app/adapters/publishing/official_api.py`) |
+| **Third-Party Authorized Bridge** | **`webhook`** (Verified HTTPS Bridge) | **No** (depends on receiving bridge such as Make, Zapier, Buffer/Metricool bridge) | **No** (Meta API rule for any partner bridge) | Depends on external bridge/SaaS | **Fully automated** (HMAC-signed + SHA-256 digest + status polling or replay-protected signed callback) | **Implemented & Tested** (`app/adapters/publishing/webhook_adapter.py`) |
+| **Manual Publishing (Fallback)** | **`manual`** (Default) | **No** | **Yes** (Personal, Creator, & Business) | **None (\$0 forever)** | **Semi-automated** (auto-schedules, validates via FFmpeg, notifies Telegram, 1-tap copy caption, manual native IG upload + Approve) | **Implemented & Tested** (`app/adapters/publishing/manual_approval.py`) |
+| **Testing Only** | **`mock`** | No | N/A | None | Simulated locally (never touches Instagram) | **Implemented & Tested** (`app/adapters/publishing/mock_adapter.py`) |
+| **Unofficial Private API** | *Not enabled* (`instagrapi` / `aiograpi`) | No | Technically yes (high ban risk) | None (often requires residential proxies) | Fragile / violates Meta ToS | **Intentionally Unsupported** (see `INSTAGRAPI_ANALYSIS.md`) |
 
 ---
 
-## Supported Built-In Paths in This System
+## 2. Why Automated Publishing Cannot Target a Personal Account
 
-### Path 1: Manual Publishing & Approval Fallback (`PUBLISHING_PROVIDER=manual` — Default)
-- **Best for:** Personal destination accounts, zero-cost operation, and initial validation.
-- **How it works:**
-  1. On each scheduled slot (driven by your Dashboard schedule + n8n heartbeat), the worker validates the next video via FFprobe/FFmpeg and moves it to `AWAITING_APPROVAL`.
-  2. The worker sends a **Telegram Ready for Manual Approval** notification with the video shortcode, caption snippet, and dashboard link (`DASHBOARD_PUBLIC_URL`).
-  3. On your phone or computer, open the Dashboard, preview/download the prepared video, copy the exact preserved caption, post it natively in the Instagram app, and click **Approve** (recording the destination URL).
-  4. The worker records `PUBLISHED`, tracks progress, and cleans up staged media after 7 days.
+Meta discontinued programmatic publishing for Personal Instagram accounts (Basic Display API deprecated in December 2024). In 2026:
+- **Every compliant automated Instagram publishing method**—whether Meta's Official API directly (`official_api`) or a Meta-approved partner (`upload_post`, Buffer, Metricool, Make, Zapier)—requires converting your destination Instagram account to a free **Professional (Business or Creator)** profile in Instagram app settings (takes ~30 seconds, reversible at any time).
+- If you must keep the destination account strictly as a **Personal** account, **`manual`** (semi-automated) is the only ToS-compliant, zero-ban-risk option.
 
-### Path 2: Generic HTTPS Webhook Bridge (`PUBLISHING_PROVIDER=webhook`)
-- **Best for:** Connecting this self-hosted queue/FFmpeg engine to an external pre-approved Meta partner or custom automation bridge without registering your own Meta Developer App.
-- **How it works:**
-  1. Set `PUBLISHING_PROVIDER=webhook`, `PUBLISHING_WEBHOOK_URL=https://...`, and `PUBLISHING_WEBHOOK_SECRET=<strong-random-secret>`.
-  2. On each scheduled slot, the worker streams the validated MP4 directly as `multipart/form-data` (`video`, `caption`, `metadata`) with an HMAC-SHA256 `X-Migration-Signature: sha256=<hex>` header and `X-Migration-Idempotency-Key`.
-  3. The receiving bridge returns `{"post_id": "...", "post_url": "..."}` (or `{"status": "awaiting_approval"}` if staging for review).
-  4. In production, `PUBLISHING_WEBHOOK_URL` is strictly validated to require `https://` and reject loopback/private/link-local IPs to prevent SSRF.
+---
 
-### Path 3: Official Instagram Content Publishing API (`PUBLISHING_PROVIDER=official_api`)
-- **Best for:** Fully automated, zero-subscription VPS publishing to your own Instagram **Business** account once you register a free Meta Developer App.
-- Uses **streaming resumable uploads** directly from your VPS to `https://rupload.facebook.com` (strictly host-validated before sending `INSTAGRAM_ACCESS_TOKEN`), requiring no external cloud storage buckets.
+## 3. Recommended Provider Choice by Situation
+
+1. **You want automated publishing WITHOUT registering your own Meta Developer App:**
+   - Convert the destination Instagram account to a free **Creator** or **Business** account.
+   - Select **`upload_post`** in **Dashboard → Accounts** (or Setup Wizard Step 4).
+   - Connect Instagram via Upload-Post's Meta-approved mobile OAuth screen (can be reconnected anytime directly from your iPhone via the **Reconnect Account** button).
+   - **Throughput note:** Upload-Post's free tier includes **10 uploads/month** (e.g., set schedule interval to `72` hours for gradual free migration, or upgrade to a paid plan ~\$16/mo for 1 video every 24h/12h).
+2. **You want \$0/month unlimited daily automated publishing (up to 100/day) with zero third-party SaaS:**
+   - Convert the destination Instagram account to a free **Business** account and register a free Meta Developer App.
+   - Select **`official_api`** in **Dashboard → Accounts**. Streams directly from your Netcup VPS to `https://rupload.facebook.com`.
+3. **You must keep a Personal Instagram account or want zero external accounts/subscriptions:**
+   - Keep **`manual`** (default). The system still automates discovery, deduplication, FFmpeg validation, scheduling, mobile video/caption staging, Telegram reminders, and history tracking.

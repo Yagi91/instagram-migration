@@ -1,4 +1,5 @@
 {
+  "id": "IgMigWf02Manul02",
   "name": "02 - Manual Run Next Migration",
   "active": false,
   "settings": {
@@ -11,7 +12,10 @@
       "name": "Manual Trigger",
       "type": "n8n-nodes-base.manualTrigger",
       "typeVersion": 1,
-      "position": [220, 300],
+      "position": [
+        220,
+        300
+      ],
       "parameters": {}
     },
     {
@@ -19,7 +23,10 @@
       "name": "Trigger Next Migration (Async)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [460, 300],
+      "position": [
+        460,
+        300
+      ],
       "parameters": {
         "method": "POST",
         "url": "http://worker:8000/api/migrations/next?async_mode=true",
@@ -44,7 +51,10 @@
       "name": "Wait 5s",
       "type": "n8n-nodes-base.wait",
       "typeVersion": 1.1,
-      "position": [700, 300],
+      "position": [
+        700,
+        300
+      ],
       "parameters": {
         "amount": 5,
         "unit": "seconds"
@@ -55,7 +65,10 @@
       "name": "Poll Job Status",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [940, 300],
+      "position": [
+        940,
+        300
+      ],
       "parameters": {
         "method": "GET",
         "url": "=http://worker:8000/api/jobs/{{ $json.id }}",
@@ -77,7 +90,10 @@
       "name": "Still Running?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [1180, 300],
+      "position": [
+        1180,
+        300
+      ],
       "parameters": {
         "conditions": {
           "conditions": [
@@ -85,13 +101,19 @@
               "id": "c1",
               "leftValue": "={{ $json.status }}",
               "rightValue": "RUNNING",
-              "operator": { "type": "string", "operation": "equals" }
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
             },
             {
               "id": "c2",
               "leftValue": "={{ $json.status }}",
               "rightValue": "QUEUED",
-              "operator": { "type": "string", "operation": "equals" }
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
             }
           ],
           "combinator": "or"
@@ -101,20 +123,58 @@
   ],
   "connections": {
     "Manual Trigger": {
-      "main": [[{ "node": "Trigger Next Migration (Async)", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Trigger Next Migration (Async)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Trigger Next Migration (Async)": {
-      "main": [[{ "node": "Wait 5s", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Wait 5s",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Wait 5s": {
-      "main": [[{ "node": "Poll Job Status", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Poll Job Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Poll Job Status": {
-      "main": [[{ "node": "Still Running?", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Still Running?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Still Running?": {
       "main": [
-        [{ "node": "Wait 5s", "type": "main", "index": 0 }],
+        [
+          {
+            "node": "Wait 5s",
+            "type": "main",
+            "index": 0
+          }
+        ],
         []
       ]
     }

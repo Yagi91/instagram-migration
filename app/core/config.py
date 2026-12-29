@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     dashboard_admin_username: str = Field(default="admin", min_length=1)
     dashboard_admin_password: str = Field(default="change-me-dashboard-password", min_length=1)
     dashboard_session_secret: str = Field(default="dev-session-secret-change-me-32chars")
+    credentials_encryption_key: str = ""
     dashboard_cookie_secure: bool = False
     dashboard_session_max_age_seconds: int = Field(default=43200, ge=300, le=604800)
     dashboard_login_max_attempts: int = Field(default=5, ge=1, le=50)
@@ -46,10 +47,10 @@ class Settings(BaseSettings):
     destination_instagram_username: str = ""
 
     # Publishing
-    publishing_provider: Literal["manual", "official_api", "webhook", "mock"] = "manual"
+    publishing_provider: Literal["manual", "official_api", "upload_post", "webhook", "mock"] = "manual"
     auto_publish_enabled: bool = False
 
-    # Official Instagram Content Publishing API
+    # Official Instagram Content Publishing API (Meta Graph API)
     instagram_graph_api_version: str = "v27.0"
     instagram_graph_api_base_url: str = "https://graph.facebook.com"
     instagram_upload_base_url: str = "https://rupload.facebook.com"
@@ -60,9 +61,26 @@ class Settings(BaseSettings):
     instagram_container_poll_interval_seconds: int = Field(default=5, ge=1, le=60)
     instagram_container_poll_timeout_seconds: int = Field(default=300, ge=10, le=1800)
 
-    # Optional Webhook Bridge Publishing Provider (no Meta Developer App on worker)
+    # Third-Party Authorized Publishing (Upload-Post — no personal Meta Developer App required)
+    upload_post_api_key: str = ""
+    upload_post_profile_username: str = ""
+    upload_post_api_base_url: str = "https://api.upload-post.com"
+    upload_post_poll_interval_seconds: int = Field(default=5, ge=1, le=60)
+    upload_post_poll_timeout_seconds: int = Field(default=300, ge=10, le=1800)
+
+    # Optional HTTPS Webhook Bridge Publishing Provider
     publishing_webhook_url: str = ""
+    publishing_webhook_status_url: str = ""
     publishing_webhook_secret: str = ""
+    publishing_webhook_idempotent: bool = False
+    publishing_webhook_poll_interval_seconds: int = Field(default=5, ge=1, le=60)
+    publishing_webhook_poll_timeout_seconds: int = Field(default=180, ge=5, le=1800)
+    publishing_webhook_callback_max_age_seconds: int = Field(default=300, ge=30, le=3600)
+
+    # Optional Standard Outbound HTTP/HTTPS Proxy (disabled by default)
+    outbound_proxy_enabled: bool = False
+    outbound_proxy_url: str = ""
+    outbound_proxy_timeout_seconds: float = Field(default=30.0, ge=5.0, le=300.0)
 
     # Scheduling & Queue
     publishing_interval_hours: int = Field(default=24, ge=1, le=720)
@@ -136,7 +154,7 @@ class Settings(BaseSettings):
                     "DASHBOARD_ADMIN_PASSWORD must be changed from placeholder in production."
                 )
 
-        # Validate trusted Meta base URLs upfront so misconfiguration fails fast at startup
+        # Validate trusted Meta & Upload-Post base URLs upfront so misconfiguration fails fast
         graph_parsed = urlparse(self.instagram_graph_api_base_url)
         if graph_parsed.scheme.lower() != "https" or (graph_parsed.hostname or "").lower() not in {
             "graph.facebook.com",
@@ -151,6 +169,13 @@ class Settings(BaseSettings):
         }:
             raise ValueError(
                 "INSTAGRAM_UPLOAD_BASE_URL must use HTTPS on rupload.facebook.com."
+            )
+        up_parsed = urlparse(self.upload_post_api_base_url)
+        if up_parsed.scheme.lower() != "https" or (up_parsed.hostname or "").lower() not in {
+            "api.upload-post.com",
+        }:
+            raise ValueError(
+                "UPLOAD_POST_API_BASE_URL must use HTTPS on api.upload-post.com."
             )
 
         if self.publishing_provider == "official_api" and self.instagram_upload_mode == "video_url":
@@ -193,6 +218,10 @@ class Settings(BaseSettings):
         return self.media_dir / "failed"
 
     @property
+    def media_thumbnails_dir(self) -> Path:
+        return self.media_dir / "thumbnails"
+
+    @property
     def credentials_dir(self) -> Path:
         return self.data_dir / "credentials"
 
@@ -219,8 +248,11 @@ class Settings(BaseSettings):
             self.internal_api_token,
             self.dashboard_admin_password,
             self.dashboard_session_secret,
+            self.credentials_encryption_key,
             self.instagram_access_token,
+            self.upload_post_api_key,
             self.publishing_webhook_secret,
+            self.outbound_proxy_url,
             self.telegram_bot_token,
             self.telegram_webhook_secret,
         ]

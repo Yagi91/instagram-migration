@@ -1,4 +1,4 @@
-"""Pydantic request/response schemas for all worker API endpoints."""
+"""Pydantic request/response schemas for all worker API endpoints (Phase 1-3)."""
 
 from __future__ import annotations
 
@@ -34,6 +34,9 @@ class MigrationRecordOut(BaseModel):
     original_published_at: Optional[datetime] = None
     local_media_path: Optional[str] = None
     processed_media_path: Optional[str] = None
+    thumbnail_path: Optional[str] = None
+    has_thumbnail: bool = False
+    has_local_media: bool = False
     media_sha256: Optional[str] = None
     media_size: Optional[int] = None
     video_duration: Optional[float] = None
@@ -42,6 +45,9 @@ class MigrationRecordOut(BaseModel):
     destination_post_id: Optional[str] = None
     destination_post_url: Optional[str] = None
     destination_container_id: Optional[str] = None
+    external_job_id: Optional[str] = None
+    external_job_status: Optional[str] = None
+    external_submitted_at: Optional[datetime] = None
     attempts: int
     manual_order: Optional[int] = None
     last_error: Optional[str] = None
@@ -68,12 +74,14 @@ class StatisticsResponse(BaseModel):
     paused_records: int
     skipped: int
     in_progress: int
+    open_issues: int = 0
     completion_percentage: float
     estimated_completion_at: Optional[datetime] = None
     free_disk_mb: float
     total_disk_mb: float
     disk_low: bool
     publishing_provider: str
+    is_automated_provider: bool = False
     auto_publish_enabled: bool
     is_paused: bool
     pause_reason: Optional[str] = None
@@ -86,6 +94,9 @@ class StatisticsResponse(BaseModel):
     last_successful_published_at: Optional[datetime] = None
     last_error: Optional[str] = None
     last_error_at: Optional[datetime] = None
+    setup_completed: bool = False
+    setup_step: int = 1
+    proxy_enabled: bool = False
 
 
 class StatusResponse(BaseModel):
@@ -115,13 +126,17 @@ class ImportRequest(BaseModel):
     method: Literal["export", "instaloader"] = "export"
     source_path: Optional[str] = Field(
         default=None,
-        description="Path to an Instagram export ZIP archive or extracted folder under /data/imports (or absolute path in dev/test).",
+        description="Path to an Instagram export ZIP archive or extracted folder under /data/imports.",
     )
     source_account: Optional[str] = Field(
         default=None,
-        description="Instagram username owning the source content. Falls back to SOURCE_INSTAGRAM_USERNAME.",
+        description="Instagram username or profile URL owning the source content.",
     )
     max_items: Optional[int] = Field(default=None, ge=1, le=5000)
+    download_media: bool = Field(
+        default=False,
+        description="For instaloader discovery: False inventories only and downloads lazily when migrating.",
+    )
 
 
 class ImportResponse(BaseModel):
@@ -136,7 +151,7 @@ class ImportResponse(BaseModel):
 class RunNextRequest(BaseModel):
     force_publish: bool = Field(
         default=False,
-        description="Explicit administrator override when AUTO_PUBLISH_ENABLED is false.",
+        description="Explicit administrator override when AUTO_PUBLISH_ENABLED is false (never bypasses global pause).",
     )
     migration_id: Optional[int] = Field(
         default=None,
@@ -148,6 +163,7 @@ class RunNextResponse(BaseModel):
     outcome: Literal[
         "published",
         "awaiting_approval",
+        "awaiting_callback",
         "paused",
         "empty_queue",
         "failed",
@@ -161,18 +177,9 @@ class RunNextResponse(BaseModel):
 
 
 class ApproveRequest(BaseModel):
-    destination_post_id: Optional[str] = Field(
-        default=None,
-        description="Optional destination post ID when confirming manual publication.",
-    )
-    destination_post_url: Optional[str] = Field(
-        default=None,
-        description="Optional destination post URL when confirming manual publication.",
-    )
-    publish_now: bool = Field(
-        default=False,
-        description="If true and provider is automated, immediately publish via the configured provider.",
-    )
+    destination_post_id: Optional[str] = None
+    destination_post_url: Optional[str] = None
+    publish_now: bool = False
 
 
 class ReconcileRequest(BaseModel):
@@ -192,6 +199,13 @@ class OrderUpdateRequest(BaseModel):
 
 class PauseRequest(BaseModel):
     reason: str = Field(default="Paused manually by administrator", min_length=1, max_length=500)
+
+
+class ResumeRequest(BaseModel):
+    skip_auth_check: bool = Field(
+        default=False,
+        description="If false (default), verifies provider connection when resuming after an auth/restriction pause.",
+    )
 
 
 class ScheduleUpdateRequest(BaseModel):
@@ -225,6 +239,172 @@ class ScheduleUpdateRequest(BaseModel):
                 raise ValueError("preferred_publish_time must be HH:MM (24h)")
             return f"{int(parts[0]):02d}:{int(parts[1]):02d}"
         return v
+
+
+# --- Phase 3: Accounts, Source Discovery, Providers, Proxy, Action Required, Setup Wizard, Webhook Callback ---
+
+
+class SourceAccountConfigRequest(BaseModel):
+    source_input: str = Field(
+        ...,
+        min_length=1,
+        max_length=512,
+        description="Source Instagram username (@handle) or full profile URL.",
+    )
+    provider: Literal["export", "instaloader"] = "export"
+
+
+class SourceDiscoverRequest(BaseModel):
+    source_input: Optional[str] = Field(default=None, max_length=512)
+    max_items: Optional[int] = Field(default=None, ge=1, le=5000)
+    download_media: bool = Field(
+        default=False,
+        description="False (recommended) inventories videos only and downloads lazily per migration job.",
+    )
+
+
+class DestinationAccountConnectRequest(BaseModel):
+    provider: Literal["manual", "official_api", "upload_post", "webhook", "mock"]
+    username: str = Field(default="", max_length=128)
+    account_identifier: str = Field(default="", max_length=256)
+    access_token: Optional[str] = Field(default=None, max_length=4096)
+    api_key: Optional[str] = Field(default=None, max_length=4096)
+    profile_username: Optional[str] = Field(default=None, max_length=256)
+    webhook_url: Optional[str] = Field(default=None, max_length=1024)
+    webhook_status_url: Optional[str] = Field(default=None, max_length=1024)
+    webhook_secret: Optional[str] = Field(default=None, max_length=1024)
+    webhook_idempotent: Optional[bool] = None
+    credential_expires_at: Optional[datetime] = None
+    test_after_save: bool = True
+
+
+class AccountConnectionOut(BaseModel):
+    role: str
+    username: str
+    profile_url: Optional[str] = None
+    provider: str
+    account_identifier: Optional[str] = None
+    auth_status: str
+    has_credentials: bool = False
+    credential_expires_at: Optional[datetime] = None
+    last_connected_at: Optional[datetime] = None
+    last_checked_at: Optional[datetime] = None
+    last_discovery_at: Optional[datetime] = None
+    last_error: Optional[str] = None
+    restrictions: list[str] = Field(default_factory=list)
+    required_action: Optional[str] = None
+    reconnect_url: Optional[str] = None
+    failed_acquisitions: int = 0
+    total_discovered: int = 0
+    already_migrated: int = 0
+    remaining: int = 0
+
+
+class AccountsOverviewResponse(BaseModel):
+    source: AccountConnectionOut
+    destination: AccountConnectionOut
+    providers: list[dict[str, Any]]
+
+
+class ConnectionTestResponse(BaseModel):
+    role: str
+    connected: bool
+    auth_status: str
+    provider: str
+    message: str
+    required_action: Optional[str] = None
+    reconnect_url: Optional[str] = None
+    account: AccountConnectionOut
+
+
+class InterventionIssueOut(BaseModel):
+    id: int
+    category: str
+    status: str
+    affected_account: str
+    migration_id: Optional[int] = None
+    summary: str
+    detail: str
+    recommended_resolution: str
+    action_options: list[str] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+    resolved_at: Optional[datetime] = None
+    resolved_by: Optional[str] = None
+
+
+class InterventionIssueListResponse(BaseModel):
+    open_count: int
+    total: int
+    items: list[InterventionIssueOut]
+
+
+class ResolveIssueRequest(BaseModel):
+    status: Literal["RESOLVED", "DISMISSED"] = "RESOLVED"
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class ProxySettingsOut(BaseModel):
+    enabled: bool
+    proxy_configured: bool
+    proxy_masked: str = ""
+    timeout_seconds: float
+    env_managed: bool = False
+
+
+class ProxySettingsUpdateRequest(BaseModel):
+    enabled: bool
+    proxy_url: Optional[str] = Field(
+        default=None,
+        max_length=1024,
+        description="Optional HTTP/HTTPS proxy URL (leave empty to keep stored encrypted URL).",
+    )
+    clear_proxy_url: bool = False
+    timeout_seconds: float = Field(default=30.0, ge=5.0, le=300.0)
+
+
+class ProxyTestResponse(BaseModel):
+    ok: bool
+    proxy: str
+    status_code: Optional[int] = None
+    latency_ms: float
+    message: str
+
+
+class TelegramSettingsOut(BaseModel):
+    configured: bool
+    bot_token_configured: bool
+    chat_id: str = ""
+    authorized_admin_ids: str = ""
+    source: Literal["dashboard", "environment", "unconfigured"]
+
+
+class TelegramSettingsUpdateRequest(BaseModel):
+    bot_token: Optional[str] = Field(default=None, max_length=512)
+    chat_id: Optional[str] = Field(default=None, max_length=64)
+    authorized_admin_ids: Optional[str] = Field(default=None, max_length=256)
+    clear_bot_token: bool = False
+
+
+class SetupStepUpdateRequest(BaseModel):
+    step: int = Field(..., ge=1, le=9)
+    completed: Optional[bool] = None
+    enable_auto_publish: Optional[bool] = None
+
+
+class SetupStateResponse(BaseModel):
+    setup_completed: bool
+    setup_step: int
+    steps: list[dict[str, Any]]
+    diagnostics: dict[str, Any]
+
+
+class WebhookCallbackRequest(BaseModel):
+    external_job_id: str = Field(..., min_length=1, max_length=256)
+    status: Literal["submitted", "processing", "published", "failed", "uncertain"]
+    destination_post_id: Optional[str] = Field(default=None, max_length=256)
+    destination_post_url: Optional[str] = Field(default=None, max_length=1024)
+    error: Optional[str] = Field(default=None, max_length=1000)
 
 
 class ActivityLogOut(BaseModel):
