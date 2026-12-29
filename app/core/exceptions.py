@@ -52,6 +52,12 @@ class RateLimitError(AccountInterventionRequiredError):
     code = "RATE_LIMITED"
 
 
+class UntrustedEndpointError(AccountInterventionRequiredError):
+    """Raised when an upload or API destination URL fails trusted host/HTTPS validation."""
+
+    code = "UNTRUSTED_ENDPOINT"
+
+
 # --- Transient Infrastructure Errors (BOUNDED RETRIES WITH EXPONENTIAL BACKOFF) ---
 
 

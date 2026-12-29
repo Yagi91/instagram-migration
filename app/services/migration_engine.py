@@ -59,15 +59,17 @@ class MigrationEngine:
         publisher: Optional[PublishingAdapter] = None,
         notifier: Optional[TelegramNotifier] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn=utcnow,
     ) -> None:
         self.settings = settings
         self.db = db
         self.storage = storage or StorageService(settings)
         self.media_processor = media_processor or MediaProcessor(settings)
-        self.queue = queue or QueueService(db, settings)
+        self.queue = queue or QueueService(db, settings, clock_fn=clock_fn)
         self.publisher = publisher or create_publishing_adapter(settings)
         self.notifier = notifier or TelegramNotifier(settings)
         self._sleep = sleep_fn
+        self._clock = clock_fn
 
     def initialize(self) -> dict[str, int]:
         """Prepare directories, ensure singleton state, and run crash recovery."""
@@ -429,6 +431,12 @@ class MigrationEngine:
                     migration_id=record_id,
                     message=f"Record #{record_id} ({shortcode}): {reason}",
                 )
+            self.notifier.notify_awaiting_approval(
+                migration_id=record_id,
+                source_shortcode=shortcode,
+                caption_preview=effective_caption,
+                dashboard_url=self.settings.dashboard_public_url,
+            )
             return {
                 "outcome": (
                     "awaiting_approval"
@@ -643,6 +651,29 @@ class MigrationEngine:
                 raise UncertainPublicationError(
                     f"Publication verification returned unverified: {verify_res.detail}"
                 )
+        except AccountInterventionRequiredError as exc:
+            # Post may already exist on Instagram, AND the account requires manual intervention!
+            self.queue.transition_status(
+                record_id,
+                MigrationStatus.NEEDS_REVIEW,
+                last_error=str(exc),
+                last_error_code=exc.code,
+            )
+            self.queue.pause_system(
+                reason=str(exc),
+                actor=f"safety_guard:{exc.code}",
+                migration_id=record_id,
+            )
+            self.notifier.notify_intervention_required(
+                category=exc.code,
+                reason=str(exc),
+                source_shortcode=shortcode,
+            )
+            return {
+                "outcome": "paused",
+                "message": str(exc),
+                "migration": self.get_record(record_id),
+            }
         except UncertainPublicationError as exc:
             self.queue.transition_status(
                 record_id,
@@ -653,7 +684,7 @@ class MigrationEngine:
             with self.db.session_scope() as session:
                 state = self.queue.ensure_system_state(session)
                 state.last_error = self._sanitize(str(exc))
-                state.last_error_at = utcnow()
+                state.last_error_at = self._clock()
                 self.queue.log_activity(
                     session,
                     level="WARNING",
@@ -676,7 +707,7 @@ class MigrationEngine:
         # Step 7: Mark PUBLISHED & notify Telegram
         final_post_id = verify_res.destination_post_id or pub_result.destination_post_id
         final_post_url = verify_res.destination_post_url or pub_result.destination_post_url
-        pub_time = utcnow()
+        pub_time = self._clock()
 
         self.queue.transition_status(
             record_id,
@@ -1043,6 +1074,10 @@ class MigrationEngine:
                 total_disk_mb=disk.total_mb,
                 disk_low=disk.is_low,
             )
+
+    def get_schedule_due(self) -> dict[str, Any]:
+        with self.db.session_scope() as session:
+            return self.queue.evaluate_schedule_due(session)
 
     def get_logs(self, *, limit: int = 100, level: Optional[str] = None) -> tuple[int, list[ActivityLog]]:
         with self.db.session_scope() as session:

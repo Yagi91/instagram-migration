@@ -20,8 +20,18 @@ function showToast(message, type = 'info') {
   setTimeout(() => el.remove(), 4500);
 }
 
+function getCsrfToken() {
+  const meta = document.querySelector('meta[name="csrf-token"]');
+  return meta ? meta.getAttribute('content') || '' : '';
+}
+
 async function apiCall(url, options = {}) {
+  const method = (options.method || 'GET').toUpperCase();
   const headers = Object.assign({}, options.headers || {});
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+    const csrf = getCsrfToken();
+    if (csrf) headers['X-CSRF-Token'] = csrf;
+  }
   if (!(options.body instanceof FormData) && options.body && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }

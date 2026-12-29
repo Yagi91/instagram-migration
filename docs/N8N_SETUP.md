@@ -25,7 +25,7 @@ In n8n, click **Workflows → Add Workflow → ⋯ → Import from File** for ea
 
 | File | Purpose | Default Trigger |
 | --- | --- | --- |
-| `01_scheduled_migration.json` | Processes 1 eligible video with async polling & overlap guard | Every 24h (`Africa/Douala`) |
+| `01_scheduled_migration.json` | Checks live Dashboard schedule (`/api/schedule/due`) and runs 1 video with async polling when due | 15-minute heartbeat (governed live by Dashboard interval, publish time, & timezone) |
 | `02_manual_migration.json` | On-demand Run Next Migration with async polling | Manual Trigger |
 | `03_dry_run_validation.json` | Validates next video with FFprobe **without** publishing | Manual Trigger |
 | `04_daily_migration_report.json` | Sends daily progress + disk space summary to Telegram | Daily 20:00 `Africa/Douala` |
@@ -42,12 +42,13 @@ After importing each workflow:
 3. Open **Workflow Settings** on workflows `01`, `04`, `06`, `07`, and `08` and set **Error Workflow** → `05 - Failed Execution Notification`.
 4. Confirm **Timezone** is set to `Africa/Douala` (or your preferred IANA timezone).
 
-## 4. Customizing Publishing Schedule
+## 4. Customizing Publishing Schedule (Live via Dashboard)
 
-- **Every 24 hours (default):** Leave `01_scheduled_migration.json` at `hoursInterval: 24`.
-- **Every 12 hours:** Edit the Schedule Trigger node to `hoursInterval: 12`.
-- **Specific publication time(s):** Change Schedule Trigger rule to `days` with `triggerAtHour` / `triggerAtMinute` (or a Custom Cron expression such as `0 10,22 * * *` for 10:00 and 22:00 `Africa/Douala`).
-- Keep the Dashboard's **Schedule & Order** interval in sync so the Estimated Completion Date reflects your chosen cadence.
+Because `01_scheduled_migration.json` checks `GET http://worker:8000/api/schedule/due` every 15 minutes, **all schedule changes made in the Dashboard take effect automatically without editing n8n**:
+
+- **Every 24 hours (default):** Dashboard → **Schedule & Order** → Interval `24`, Preferred Publish Time `10:00`, Timezone `Africa/Douala`.
+- **Every 12 hours:** Change Interval to `12` in the Dashboard (publishes at e.g. `10:00` and `22:00` in your chosen timezone).
+- **Custom interval / publish time / timezone:** Update directly in the Dashboard; `/api/schedule/due` immediately recalculates the next slot and only returns `is_due: true` when the window arrives and the worker is idle & unpaused.
 
 ## 5. Safe Activation Order
 

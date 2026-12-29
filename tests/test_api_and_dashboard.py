@@ -116,25 +116,39 @@ def test_dashboard_authentication_and_ui_access(
     api_client: TestClient,
     test_settings: Settings,
 ):
+    import re
+
     # Unauthenticated visit to / redirects to /login
     r_anon = api_client.get("/", follow_redirects=False)
     assert r_anon.status_code == 303
     assert r_anon.headers["location"] == "/login"
 
-    # Wrong password returns 401
+    def _get_login_csrf() -> str:
+        page = api_client.get("/login")
+        assert page.status_code == 200
+        m = re.search(r'name="csrf_token"\s+value="([^"]+)"', page.text)
+        assert m, "Login CSRF token input not found"
+        return m.group(1)
+
+    # Wrong password with valid login CSRF returns 401
     bad_login = api_client.post(
         "/login",
-        data={"username": "admin", "password": "wrong-password"},
+        data={
+            "username": "admin",
+            "password": "wrong-password",
+            "csrf_token": _get_login_csrf(),
+        },
         follow_redirects=False,
     )
     assert bad_login.status_code == 401
 
-    # Valid login sets HttpOnly cookie and renders dashboard HTML
+    # Valid login sets HttpOnly cookie and renders dashboard HTML with session CSRF meta tag
     good_login = api_client.post(
         "/login",
         data={
             "username": test_settings.dashboard_admin_username,
             "password": test_settings.dashboard_admin_password,
+            "csrf_token": _get_login_csrf(),
         },
         follow_redirects=False,
     )
@@ -145,10 +159,20 @@ def test_dashboard_authentication_and_ui_access(
     assert home.status_code == 200
     assert "Instagram Content Migration" in home.text
     assert "Migration Progress" in home.text
+    csrf_match = re.search(r'<meta name="csrf-token" content="([^"]+)"', home.text)
+    assert csrf_match, "Session CSRF meta tag missing"
+    csrf_token = csrf_match.group(1)
 
-    # Authenticated dashboard cookie can also call schedule update endpoint
+    # Cookie-authenticated mutating request requires X-CSRF-Token
+    no_csrf = api_client.patch(
+        "/api/settings/schedule",
+        json={"publishing_interval_hours": 12, "timezone": "Africa/Douala"},
+    )
+    assert no_csrf.status_code == 403
+
     sched = api_client.patch(
         "/api/settings/schedule",
+        headers={"X-CSRF-Token": csrf_token},
         json={"publishing_interval_hours": 12, "timezone": "Africa/Douala"},
     )
     assert sched.status_code == 200

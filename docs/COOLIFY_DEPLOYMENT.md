@@ -40,6 +40,8 @@ This guide covers deploying the self-hosted Instagram Content Migration System o
    - `DASHBOARD_ADMIN_PASSWORD=<strong-password>`
    - `DASHBOARD_SESSION_SECRET=<generated>`
    - `DASHBOARD_COOKIE_SECURE=true` *(set `false` ONLY if accessing via `http://localhost:8000` SSH tunnel)*
+   - `DASHBOARD_TRUST_PROXY_HEADERS=true` *(enable when behind Coolify's Traefik proxy so login rate limiting tracks real client IPs)*
+   - `DASHBOARD_PUBLIC_URL=https://ig-migrate.yourdomain.com` *(optional; included in Telegram manual-approval notifications)*
    - `N8N_ENCRYPTION_KEY=<generated>`
    - `SOURCE_INSTAGRAM_USERNAME=<old_handle>`
    - `DESTINATION_INSTAGRAM_USERNAME=<new_handle>`

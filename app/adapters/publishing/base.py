@@ -65,12 +65,15 @@ def create_publishing_adapter(settings: Settings) -> PublishingAdapter:
     from app.adapters.publishing.manual_approval import ManualApprovalPublishingAdapter
     from app.adapters.publishing.mock_adapter import MockPublishingAdapter
     from app.adapters.publishing.official_api import OfficialInstagramAPIAdapter
+    from app.adapters.publishing.webhook_adapter import WebhookPublishingAdapter
 
     provider = settings.publishing_provider
     if provider == "official_api":
         return OfficialInstagramAPIAdapter(settings)
     if provider == "manual":
         return ManualApprovalPublishingAdapter(settings)
+    if provider == "webhook":
+        return WebhookPublishingAdapter(settings)
     if provider == "mock":
         return MockPublishingAdapter()
     raise ValueError(f"Unsupported publishing provider: {provider}")

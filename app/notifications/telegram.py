@@ -104,6 +104,25 @@ class TelegramNotifier:
         )
         return self.send_message(msg)
 
+    def notify_awaiting_approval(
+        self,
+        *,
+        migration_id: int,
+        source_shortcode: str,
+        caption_preview: str,
+        dashboard_url: str = "",
+    ) -> bool:
+        link_line = f"\nDashboard: {dashboard_url}" if dashboard_url else ""
+        snippet = self._sanitize(caption_preview).strip()[:240] or "(no caption)"
+        msg = (
+            "Instagram Migration — Ready for Manual Approval\n\n"
+            f"Record: #{migration_id} ({source_shortcode})\n"
+            f"Caption: {snippet}\n\n"
+            "Preview the prepared video in the dashboard, publish it on Instagram, "
+            f"and click Approve to confirm.{link_line}"
+        )
+        return self.send_message(msg)
+
     def notify_intervention_required(
         self,
         *,

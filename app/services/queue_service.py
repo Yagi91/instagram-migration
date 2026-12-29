@@ -58,9 +58,15 @@ REMAINING_STATUSES = (
 class QueueService:
     """Handles SQLite-backed migration queue operations, locking, and crash recovery."""
 
-    def __init__(self, db: DatabaseManager, settings: Settings) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        settings: Settings,
+        clock_fn=utcnow,
+    ) -> None:
         self.db = db
         self.settings = settings
+        self._clock = clock_fn
 
     def ensure_system_state(self, session: Session) -> SystemState:
         """Fetch or initialize the singleton SystemState row."""
@@ -485,6 +491,88 @@ class QueueService:
             session.flush()
             return state
 
+    def compute_schedule_window(
+        self,
+        state: SystemState,
+        *,
+        remaining: int,
+        now_utc: Optional[datetime] = None,
+    ) -> tuple[bool, str, Optional[datetime]]:
+        """Evaluate whether a scheduled migration run is due right now based on dashboard settings.
+
+        Returns (is_due, reason, next_scheduled_at_utc).
+        """
+        now = now_utc or self._clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+
+        if state.is_paused:
+            return False, "paused", None
+        if state.active_migration_id is not None:
+            return False, "busy", None
+        if remaining <= 0:
+            return False, "empty_queue", None
+
+        tz = ZoneInfo(state.timezone)
+        now_local = now.astimezone(tz)
+        interval_hours = max(int(state.publishing_interval_hours), 1)
+        hour, minute = (int(p) for p in state.preferred_publish_time.split(":"))
+        today_anchor = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+        last_pub = state.last_successful_published_at
+        if last_pub is None:
+            if now_local >= today_anchor:
+                return True, "due", today_anchor.astimezone(timezone.utc)
+            return False, "not_yet_due", today_anchor.astimezone(timezone.utc)
+
+        if last_pub.tzinfo is None:
+            last_pub = last_pub.replace(tzinfo=timezone.utc)
+        last_pub_local = last_pub.astimezone(tz)
+
+        if 24 % interval_hours == 0:
+            # Periodic daily grid anchored to preferred_publish_time in configured timezone
+            min_next_local = last_pub_local + timedelta(hours=interval_hours) - timedelta(minutes=15)
+            slot = min_next_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            while slot > min_next_local:
+                slot -= timedelta(hours=interval_hours)
+            while slot < min_next_local:
+                slot += timedelta(hours=interval_hours)
+            next_utc = slot.astimezone(timezone.utc)
+        else:
+            next_utc = last_pub + timedelta(hours=interval_hours)
+
+        if now >= next_utc:
+            return True, "due", next_utc
+        return False, "not_yet_due", next_utc
+
+    def evaluate_schedule_due(self, session: Session, *, now_utc: Optional[datetime] = None) -> dict[str, Any]:
+        """Return structured due status for n8n's heartbeat trigger."""
+        now = now_utc or self._clock()
+        state = self.ensure_system_state(session)
+        eligible_count = int(
+            session.scalar(
+                select(func.count(MigrationRecord.id)).where(
+                    MigrationRecord.status.in_(ELIGIBLE_RUN_STATUSES)
+                )
+            )
+            or 0
+        )
+        is_due, reason, next_scheduled = self.compute_schedule_window(
+            state, remaining=eligible_count, now_utc=now
+        )
+        return {
+            "is_due": is_due,
+            "reason": reason,
+            "now_utc": now,
+            "next_scheduled_at": next_scheduled,
+            "publishing_interval_hours": state.publishing_interval_hours,
+            "preferred_publish_time": state.preferred_publish_time,
+            "timezone": state.timezone,
+            "remaining": eligible_count,
+            "is_paused": state.is_paused,
+            "active_migration_id": state.active_migration_id,
+        }
+
     def compute_statistics(self, session: Session, *, free_disk_mb: float, total_disk_mb: float, disk_low: bool) -> dict[str, Any]:
         """Aggregate queue metrics, completion percentage, next schedule, and ETA."""
         state = self.ensure_system_state(session)
@@ -509,30 +597,15 @@ class QueueService:
         eligible_total = max(total - skipped, 0)
         completion_pct = round((published / eligible_total) * 100.0, 2) if eligible_total > 0 else 0.0
 
-        now_utc = utcnow()
-        tz = ZoneInfo(state.timezone)
-        now_local = now_utc.astimezone(tz)
+        now_utc = self._clock()
         interval_hours = max(state.publishing_interval_hours, 1)
-
-        # Calculate next scheduled slot
-        next_scheduled: Optional[datetime] = None
-        if not state.is_paused and remaining > 0:
-            if state.last_successful_published_at:
-                last_pub = state.last_successful_published_at
-                if last_pub.tzinfo is None:
-                    last_pub = last_pub.replace(tzinfo=timezone.utc)
-                candidate = last_pub + timedelta(hours=interval_hours)
-                next_scheduled = candidate if candidate > now_utc else now_utc
-            else:
-                hour, minute = (int(p) for p in state.preferred_publish_time.split(":"))
-                today_slot = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                if today_slot <= now_local:
-                    today_slot += timedelta(hours=interval_hours)
-                next_scheduled = today_slot.astimezone(timezone.utc)
+        _, _, next_scheduled = self.compute_schedule_window(
+            state, remaining=remaining, now_utc=now_utc
+        )
 
         estimated_completion: Optional[datetime] = None
         if remaining > 0:
-            base_time = next_scheduled or now_utc
+            base_time = max(next_scheduled, now_utc) if next_scheduled else now_utc
             estimated_completion = base_time + timedelta(hours=interval_hours * max(remaining - 1, 0))
 
         return {

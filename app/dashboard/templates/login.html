@@ -16,6 +16,7 @@
     {% endif %}
 
     <form method="post" action="/login" class="stack-md">
+      <input type="hidden" name="csrf_token" value="{{ login_csrf_token or '' }}" />
       <label class="field">
         <span>Administrator Username</span>
         <input type="text" name="username" required autocomplete="username" autofocus />

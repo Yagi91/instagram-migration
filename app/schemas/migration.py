@@ -98,6 +98,19 @@ class StatusResponse(BaseModel):
     statistics: StatisticsResponse
 
 
+class ScheduleDueResponse(BaseModel):
+    is_due: bool
+    reason: Literal["due", "not_yet_due", "paused", "busy", "empty_queue"]
+    now_utc: datetime
+    next_scheduled_at: Optional[datetime] = None
+    publishing_interval_hours: int
+    preferred_publish_time: str
+    timezone: str
+    remaining: int
+    is_paused: bool
+    active_migration_id: Optional[int] = None
+
+
 class ImportRequest(BaseModel):
     method: Literal["export", "instaloader"] = "export"
     source_path: Optional[str] = Field(

@@ -105,7 +105,7 @@ instagram-migration/
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 
 cp .env.example .env
 # Set APP_ENV=development and DATA_DIR=./data in .env for local testing
@@ -115,32 +115,34 @@ alembic upgrade head
 uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --reload
 ```
 
-### Run Automated Tests
+### Run Automated Tests & CI
 ```bash
 pytest -v
 ```
-All tests run against isolated temporary `/data` directories, real local FFmpeg-generated MP4/MKV clips, and mocked HTTP/publishing adapters—zero real Instagram credentials required and zero real content published.
+All tests run against isolated temporary `/data` directories, real local FFmpeg-generated MP4/MKV clips, and mocked HTTP/publishing adapters—zero real Instagram credentials required and zero real content published. GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) automatically runs `pip check`, Alembic migration checks, n8n workflow validation, Docker Compose validation, `pytest`, and a Docker build check on every push.
 
 ---
 
 ## Environment Variable Configuration
 
-All settings are documented in [`.env.example`](.env.example) and validated by Pydantic at startup (in `APP_ENV=production`, placeholder secrets are rejected immediately):
+All settings are documented in [`.env.example`](.env.example) and validated by Pydantic at startup (in `APP_ENV=production`, placeholder secrets and untrusted Meta endpoints are rejected immediately):
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `APP_ENV` | `production` | `development`, `testing`, or `production` |
 | `TZ` / `GENERIC_TIMEZONE` | `Africa/Douala` | Default timezone for worker and n8n |
 | `INTERNAL_API_TOKEN` | *(required)* | Shared token between n8n HTTP Request credentials and worker `/api/*` |
-| `DASHBOARD_ADMIN_USERNAME` / `PASSWORD` | `admin` / *(required)* | Dashboard administrator login |
-| `DASHBOARD_SESSION_SECRET` | *(required)* | HMAC secret signing HttpOnly dashboard cookies |
+| `DASHBOARD_ADMIN_USERNAME` / `PASSWORD` | `admin` / *(required)* | Dashboard administrator login (supports plain secret or `scrypt$...` hash) |
+| `DASHBOARD_SESSION_SECRET` | *(required)* | HMAC secret signing revocable HttpOnly dashboard cookies + CSRF tokens |
 | `DASHBOARD_COOKIE_SECURE` | `true` | Set `true` behind Coolify HTTPS; `false` only over `localhost` SSH tunnel |
-| `PUBLISHING_PROVIDER` | `manual` | `manual`, `official_api`, or `mock` |
+| `DASHBOARD_LOGIN_MAX_ATTEMPTS` | `5` | Sliding-window brute-force protection limit (default window: 15 min) |
+| `PUBLISHING_PROVIDER` | `manual` | `manual`, `official_api`, `webhook`, or `mock` |
 | `AUTO_PUBLISH_ENABLED` | `false` | Safety switch—disabled by default so setup/tests never publish automatically |
 | `DESTINATION_INSTAGRAM_ACCOUNT_ID` | *(empty)* | Destination IG Business Account ID (for `official_api`) |
 | `INSTAGRAM_ACCESS_TOKEN` | *(empty)* | Meta Graph API access token (isolated inside worker container only) |
-| `INSTAGRAM_UPLOAD_MODE` | `resumable` | `resumable` (direct VPS upload via `rupload.facebook.com`, no S3) or `video_url` |
-| `PUBLISHING_INTERVAL_HOURS` | `24` | `12`, `24`, or custom hours between posts |
+| `INSTAGRAM_UPLOAD_MODE` | `resumable` | `resumable` (streamed direct VPS upload via `rupload.facebook.com`, no S3) or `video_url` |
+| `PUBLISHING_WEBHOOK_URL` / `SECRET` | *(empty)* | Optional HTTPS webhook bridge endpoint & HMAC-SHA256 signing secret (`webhook` mode) |
+| `PUBLISHING_INTERVAL_HOURS` | `24` | `12`, `24`, or custom hours between posts (evaluated live via `/api/schedule/due`) |
 | `MIGRATION_ORDERING` | `oldest_first` | `oldest_first`, `newest_first`, or `manual` |
 | `CAPTION_TRANSFORM_ENABLED` | `false` | Optional prefix/suffix/hashtag stripping (off by default) |
 | `MIN_FREE_DISK_SPACE_MB` | `2048` | Suspends imports/downloads if free VPS disk drops below threshold |
@@ -158,7 +160,7 @@ See the full Netcup VPS + Coolify deployment guide in [docs/COOLIFY_DEPLOYMENT.m
 
 Summary:
 1. Create a **Docker Compose** resource in Coolify pointing to `https://github.com/Yagi91/instagram-migration.git`.
-2. Add your secrets and account variables in Coolify's **Environment Variables** tab.
+2. Add your secrets and account variables in Coolify's **Environment Variables** tab (set `DASHBOARD_TRUST_PROXY_HEADERS=true` when behind Coolify's Traefik reverse proxy so login rate limiting tracks real client IPs).
 3. Access securely via Coolify HTTPS reverse proxy (recommended for mobile) **or** keep ports bound to `127.0.0.1` and connect via SSH tunnel (no custom domain needed).
 
 ---
@@ -178,7 +180,7 @@ Summary:
 ### Method B: Authorized Public Acquisition (Optional Instaloader)
 - Set `INSTALOADER_ENABLED=true` and `SOURCE_INSTAGRAM_USERNAME=<handle>` only for accounts you own or have permission to migrate.
 - Acquires video posts and Reels in read-only mode without ever modifying, liking, or deleting anything on the source account.
-- If Instagram rate-limits or challenges access, acquisition immediately suspends and alerts Telegram—never attempts to bypass restrictions.
+- If Instagram rate-limits or challenges access, acquisition immediately suspends the workflow and alerts Telegram—never attempts to bypass restrictions.
 
 ---
 
@@ -188,14 +190,17 @@ Publishing is decoupled behind `app/adapters/publishing/base.py`:
 
 1. **Official Instagram Content Publishing API (`PUBLISHING_PROVIDER=official_api`):**
    - Requires an Instagram **Business** account connected to a Meta Developer App with `instagram_basic` / `instagram_content_publish` permissions.
-   - Uses `INSTAGRAM_UPLOAD_MODE=resumable` by default so videos upload straight from your VPS to `rupload.facebook.com` without needing S3/GCS.
+   - Streams video bytes in 1 MiB chunks directly from disk to `https://rupload.facebook.com` (never loads full video files into RAM) and validates every Graph/upload URL against strict trusted Meta HTTPS hosts before attaching credentials.
    - Polls container processing status until `FINISHED`, calls `media_publish`, and verifies the live post permalink before marking `PUBLISHED`.
-2. **Manual Publishing & Approval (`PUBLISHING_PROVIDER=manual` — Default):**
-   - Validates each video, stages it into `AWAITING_APPROVAL`, lets you preview video and copy the exact caption from your phone, and mark it published with the destination post URL once posted.
-3. **Mock Adapter (`PUBLISHING_PROVIDER=mock`):**
+2. **Manual Publishing & Approval (`PUBLISHING_PROVIDER=manual` — Default Fallback):**
+   - Requires zero Meta Developer registration and works on any Instagram account type.
+   - Validates each video, stages it into `AWAITING_APPROVAL`, sends a Telegram notification with caption snippet, and lets you preview and mark it published once posted natively.
+3. **HTTPS Webhook Bridge (`PUBLISHING_PROVIDER=webhook`):**
+   - Streams validated videos to a signed HTTPS bridge (e.g., Buffer/Metricool/Make/Zapier webhook) so you can use a Meta-approved partner without registering your own Meta Developer App.
+4. **Mock Adapter (`PUBLISHING_PROVIDER=mock`):**
    - Used for local testing and CI/pytest verification; publishes nothing externally.
 
-For a detailed assessment of `instagrapi` as an unofficial alternative and why it is excluded from the core stack, read [docs/INSTAGRAPI_ANALYSIS.md](docs/INSTAGRAPI_ANALYSIS.md).
+For a full, honest evaluation of publishing alternatives without Meta Developer registration and why unofficial Private APIs are excluded from the core stack, see [docs/PUBLISHING_ALTERNATIVES.md](docs/PUBLISHING_ALTERNATIVES.md) and [docs/INSTAGRAPI_ANALYSIS.md](docs/INSTAGRAPI_ANALYSIS.md).
 
 ---
 

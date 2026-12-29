@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
@@ -33,6 +34,11 @@ class Settings(BaseSettings):
     dashboard_admin_password: str = Field(default="change-me-dashboard-password", min_length=1)
     dashboard_session_secret: str = Field(default="dev-session-secret-change-me-32chars")
     dashboard_cookie_secure: bool = False
+    dashboard_session_max_age_seconds: int = Field(default=43200, ge=300, le=604800)
+    dashboard_login_max_attempts: int = Field(default=5, ge=1, le=50)
+    dashboard_login_window_seconds: int = Field(default=900, ge=60, le=86400)
+    dashboard_trust_proxy_headers: bool = False
+    dashboard_public_url: str = ""
 
     # Accounts
     source_instagram_username: str = ""
@@ -40,7 +46,7 @@ class Settings(BaseSettings):
     destination_instagram_username: str = ""
 
     # Publishing
-    publishing_provider: Literal["manual", "official_api", "mock"] = "manual"
+    publishing_provider: Literal["manual", "official_api", "webhook", "mock"] = "manual"
     auto_publish_enabled: bool = False
 
     # Official Instagram Content Publishing API
@@ -53,6 +59,10 @@ class Settings(BaseSettings):
     instagram_share_to_feed: bool = True
     instagram_container_poll_interval_seconds: int = Field(default=5, ge=1, le=60)
     instagram_container_poll_timeout_seconds: int = Field(default=300, ge=10, le=1800)
+
+    # Optional Webhook Bridge Publishing Provider (no Meta Developer App on worker)
+    publishing_webhook_url: str = ""
+    publishing_webhook_secret: str = ""
 
     # Scheduling & Queue
     publishing_interval_hours: int = Field(default=24, ge=1, le=720)
@@ -125,6 +135,24 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "DASHBOARD_ADMIN_PASSWORD must be changed from placeholder in production."
                 )
+
+        # Validate trusted Meta base URLs upfront so misconfiguration fails fast at startup
+        graph_parsed = urlparse(self.instagram_graph_api_base_url)
+        if graph_parsed.scheme.lower() != "https" or (graph_parsed.hostname or "").lower() not in {
+            "graph.facebook.com",
+            "graph.instagram.com",
+        }:
+            raise ValueError(
+                "INSTAGRAM_GRAPH_API_BASE_URL must use HTTPS on graph.facebook.com or graph.instagram.com."
+            )
+        upload_parsed = urlparse(self.instagram_upload_base_url)
+        if upload_parsed.scheme.lower() != "https" or (upload_parsed.hostname or "").lower() not in {
+            "rupload.facebook.com",
+        }:
+            raise ValueError(
+                "INSTAGRAM_UPLOAD_BASE_URL must use HTTPS on rupload.facebook.com."
+            )
+
         if self.publishing_provider == "official_api" and self.instagram_upload_mode == "video_url":
             if not self.public_media_base_url.strip():
                 raise ValueError(
@@ -192,6 +220,7 @@ class Settings(BaseSettings):
             self.dashboard_admin_password,
             self.dashboard_session_secret,
             self.instagram_access_token,
+            self.publishing_webhook_secret,
             self.telegram_bot_token,
             self.telegram_webhook_secret,
         ]

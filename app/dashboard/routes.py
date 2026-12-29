@@ -1,20 +1,30 @@
-"""Dashboard HTML routes protected by signed HttpOnly administrator session cookies."""
+"""Dashboard HTML routes protected by rate-limited login, CSRF tokens, and revocable cookies."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Form, Query, Request, status
+from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from app.api.deps import get_app_settings, get_authenticated_dashboard_user, get_engine
+from app.api.deps import (
+    get_app_settings,
+    get_authenticated_session,
+    get_engine,
+    get_login_rate_limiter,
+    get_session_manager,
+)
 from app.core.config import Settings
 from app.core.security import (
+    LOGIN_CSRF_COOKIE_NAME,
+    LOGIN_CSRF_MAX_AGE_SECONDS,
     SESSION_COOKIE_NAME,
-    SESSION_MAX_AGE_SECONDS,
-    create_session_token,
+    LoginRateLimiter,
+    SessionData,
+    SessionManager,
+    verify_csrf_token,
     verify_dashboard_credentials,
 )
 from app.models.migration import MigrationStatus
@@ -24,19 +34,41 @@ templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 router = APIRouter(include_in_schema=False)
 
 
+def _client_ip(request: Request, settings: Settings) -> str:
+    if settings.dashboard_trust_proxy_headers:
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 @router.get("/login", response_class=HTMLResponse)
 def login_page(
     request: Request,
     error: Optional[str] = Query(default=None),
-    user: Optional[str] = Depends(get_authenticated_dashboard_user),
+    session: Optional[SessionData] = Depends(get_authenticated_session),
+    session_manager: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_app_settings),
 ):
-    if user:
+    if session:
         return RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
-    return templates.TemplateResponse(
+
+    login_csrf = session_manager.create_login_csrf_token()
+    response = templates.TemplateResponse(
         request=request,
         name="login.html",
-        context={"error": error},
+        context={"error": error, "login_csrf_token": login_csrf},
     )
+    response.set_cookie(
+        key=LOGIN_CSRF_COOKIE_NAME,
+        value=login_csrf,
+        max_age=LOGIN_CSRF_MAX_AGE_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=settings.dashboard_cookie_secure,
+        path="/",
+    )
+    return response
 
 
 @router.post("/login")
@@ -44,33 +76,136 @@ def login_submit(
     request: Request,
     username: str = Form(...),
     password: str = Form(...),
+    csrf_token: str = Form(default=""),
+    login_csrf_cookie: Optional[str] = Cookie(default=None, alias=LOGIN_CSRF_COOKIE_NAME),
     settings: Settings = Depends(get_app_settings),
+    session_manager: SessionManager = Depends(get_session_manager),
+    limiter: LoginRateLimiter = Depends(get_login_rate_limiter),
+    engine: MigrationEngine = Depends(get_engine),
 ):
-    if not verify_dashboard_credentials(username, password, settings):
-        return templates.TemplateResponse(
+    client_ip = _client_ip(request, settings)
+    ip_key = f"ip:{client_ip}"
+    user_key = f"ip:{client_ip}:user:{username.strip().lower()}"
+
+    allowed_ip, retry_ip = limiter.check_allowed(ip_key)
+    allowed_user, retry_user = limiter.check_allowed(user_key)
+    if not allowed_ip or not allowed_user:
+        retry_after = max(retry_ip, retry_user)
+        with engine.db.session_scope() as db_session:
+            engine.queue.log_activity(
+                db_session,
+                level="WARNING",
+                event_type="LOGIN_RATE_LIMITED",
+                message=f"Blocked dashboard login from {client_ip} due to repeated failed attempts.",
+            )
+        new_csrf = session_manager.create_login_csrf_token()
+        resp = templates.TemplateResponse(
             request=request,
             name="login.html",
-            context={"error": "Invalid administrator username or password."},
+            context={
+                "error": f"Too many failed login attempts. Try again in {retry_after} seconds.",
+                "login_csrf_token": new_csrf,
+            },
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            headers={"Retry-After": str(retry_after)},
+        )
+        resp.set_cookie(
+            key=LOGIN_CSRF_COOKIE_NAME,
+            value=new_csrf,
+            max_age=LOGIN_CSRF_MAX_AGE_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=settings.dashboard_cookie_secure,
+            path="/",
+        )
+        return resp
+
+    if not session_manager.verify_login_csrf_token(login_csrf_cookie, csrf_token):
+        new_csrf = session_manager.create_login_csrf_token()
+        resp = templates.TemplateResponse(
+            request=request,
+            name="login.html",
+            context={
+                "error": "Session verification expired. Please try signing in again.",
+                "login_csrf_token": new_csrf,
+            },
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+        resp.set_cookie(
+            key=LOGIN_CSRF_COOKIE_NAME,
+            value=new_csrf,
+            max_age=LOGIN_CSRF_MAX_AGE_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=settings.dashboard_cookie_secure,
+            path="/",
+        )
+        return resp
+
+    if not verify_dashboard_credentials(username, password, settings):
+        limiter.record_failure(ip_key)
+        limiter.record_failure(user_key)
+        with engine.db.session_scope() as db_session:
+            engine.queue.log_activity(
+                db_session,
+                level="WARNING",
+                event_type="LOGIN_FAILED",
+                message=f"Failed dashboard login attempt from {client_ip}.",
+            )
+        new_csrf = session_manager.create_login_csrf_token()
+        resp = templates.TemplateResponse(
+            request=request,
+            name="login.html",
+            context={
+                "error": "Invalid administrator username or password.",
+                "login_csrf_token": new_csrf,
+            },
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
+        resp.set_cookie(
+            key=LOGIN_CSRF_COOKIE_NAME,
+            value=new_csrf,
+            max_age=LOGIN_CSRF_MAX_AGE_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=settings.dashboard_cookie_secure,
+            path="/",
+        )
+        return resp
 
-    token = create_session_token(username, settings)
+    limiter.record_success(ip_key)
+    limiter.record_success(user_key)
+    token, _ = session_manager.create_session(username)
     response = RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
+    response.delete_cookie(key=LOGIN_CSRF_COOKIE_NAME, path="/")
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
-        max_age=SESSION_MAX_AGE_SECONDS,
+        max_age=settings.dashboard_session_max_age_seconds,
         httponly=True,
         samesite="lax",
         secure=settings.dashboard_cookie_secure,
+        path="/",
     )
     return response
 
 
 @router.post("/logout")
-def logout_submit():
+def logout_submit(
+    csrf_token: str = Form(default=""),
+    session: Optional[SessionData] = Depends(get_authenticated_session),
+    session_manager: SessionManager = Depends(get_session_manager),
+):
+    if session is not None:
+        if not verify_csrf_token(session.csrf_token, csrf_token):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Missing or invalid CSRF token for logout.",
+            )
+        session_manager.revoke(session.session_id)
+
     response = RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
-    response.delete_cookie(key=SESSION_COOKIE_NAME)
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
     return response
 
 
@@ -79,11 +214,11 @@ def dashboard_home(
     request: Request,
     status_filter: Optional[str] = Query(default=None, alias="status"),
     search: Optional[str] = Query(default=None),
-    user: Optional[str] = Depends(get_authenticated_dashboard_user),
+    session: Optional[SessionData] = Depends(get_authenticated_session),
     engine: MigrationEngine = Depends(get_engine),
     settings: Settings = Depends(get_app_settings),
 ):
-    if not user:
+    if not session:
         return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
 
     stats = engine.get_statistics()
@@ -112,7 +247,8 @@ def dashboard_home(
         request=request,
         name="index.html",
         context={
-            "user": user,
+            "user": session.username,
+            "csrf_token": session.csrf_token,
             "stats": stats,
             "worker_status": worker_status,
             "records": records,

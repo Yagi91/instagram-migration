@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import logging
+from pathlib import Path
 import time
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -16,6 +19,7 @@ from app.adapters.publishing.base import (
 )
 from app.core.config import Settings
 from app.core.exceptions import (
+    AccountInterventionRequiredError,
     AccountRestrictionError,
     AuthenticationError,
     CaptchaRequiredError,
@@ -28,20 +32,80 @@ from app.core.exceptions import (
     TransientInfrastructureError,
     UncertainPublicationError,
     UnexpectedProviderResponseError,
+    UntrustedEndpointError,
 )
 from app.core.logging import sanitize_text
 
 logger = logging.getLogger(__name__)
 
+# Strict allowlists for transmitting OAuth/Bearer Instagram credentials
+TRUSTED_META_GRAPH_HOSTS: frozenset[str] = frozenset(
+    {
+        "graph.facebook.com",
+        "graph.instagram.com",
+    }
+)
+TRUSTED_META_UPLOAD_HOSTS: frozenset[str] = frozenset(
+    {
+        "rupload.facebook.com",
+    }
+)
+UPLOAD_STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunks
+
+
+def validate_trusted_meta_url(url: str, *, allowed_hosts: frozenset[str]) -> str:
+    """Strictly validate a destination URL before transmitting Instagram credentials.
+
+    Enforces:
+    - HTTPS scheme only
+    - No embedded userinfo (prevents https://rupload.facebook.com@evil.com spoofing)
+    - Standard HTTPS port only (None or 443)
+    - Exact lowercase hostname membership in the trusted Meta allowlist
+    """
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() != "https":
+        raise UntrustedEndpointError(
+            f"Refused to send Instagram credentials to non-HTTPS endpoint: scheme={parsed.scheme!r}"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise UntrustedEndpointError(
+            "Refused to send Instagram credentials to URL containing embedded userinfo."
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise UntrustedEndpointError(f"Refused invalid port in Meta endpoint URL: {exc}") from exc
+    if port not in (None, 443):
+        raise UntrustedEndpointError(
+            f"Refused to send Instagram credentials to non-standard port: {port}"
+        )
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if hostname not in allowed_hosts:
+        raise UntrustedEndpointError(
+            f"Refused to send Instagram credentials to untrusted host '{hostname}'. "
+            f"Allowed hosts: {', '.join(sorted(allowed_hosts))}."
+        )
+    return url.strip()
+
+
+def _iter_file_chunks(path: Path, chunk_size: int = UPLOAD_STREAM_CHUNK_BYTES) -> Iterator[bytes]:
+    """Stream file bytes off disk in fixed chunks so large videos never load into RAM."""
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+
 
 class OfficialInstagramAPIAdapter(PublishingAdapter):
     """Publishes Reels via Meta's official Instagram Content Publishing API.
 
-    Supports:
-    - Resumable upload (`upload_type=resumable`) directly from local VPS files
-      to `rupload.facebook.com`, requiring no external S3/GCS bucket.
-    - Optional `video_url` fetch mode when `INSTAGRAM_UPLOAD_MODE=video_url`
-      and `PUBLIC_MEDIA_BASE_URL` is configured.
+    Security & Memory Guarantees:
+    - Validates every Graph API URL and Meta-returned resumable upload URI against
+      trusted Meta HTTPS hosts before attaching OAuth/Bearer credentials.
+    - Streams video bytes in 1 MiB chunks directly from disk with explicit Content-Length
+      instead of reading the entire file into memory.
     """
 
     provider_name = "official_api"
@@ -52,16 +116,19 @@ class OfficialInstagramAPIAdapter(PublishingAdapter):
         settings: Settings,
         client: Optional[httpx.Client] = None,
         sleep_fn=time.sleep,
+        chunk_size: int = UPLOAD_STREAM_CHUNK_BYTES,
     ) -> None:
         self.settings = settings
         self._external_client = client
         self._sleep = sleep_fn
+        self._chunk_size = chunk_size
 
     def _get_client(self) -> httpx.Client:
         if self._external_client is not None:
             return self._external_client
         return httpx.Client(
-            timeout=httpx.Timeout(connect=15.0, read=120.0, write=300.0, pool=15.0)
+            timeout=httpx.Timeout(connect=15.0, read=120.0, write=300.0, pool=15.0),
+            follow_redirects=False,  # Never silently redirect credentials to another host
         )
 
     def _require_credentials(self, destination_account_id: str) -> tuple[str, str]:
@@ -81,7 +148,8 @@ class OfficialInstagramAPIAdapter(PublishingAdapter):
         base = self.settings.instagram_graph_api_base_url.rstrip("/")
         version = self.settings.instagram_graph_api_version.strip("/")
         clean_path = path.lstrip("/")
-        return f"{base}/{version}/{clean_path}"
+        full_url = f"{base}/{version}/{clean_path}"
+        return validate_trusted_meta_url(full_url, allowed_hosts=TRUSTED_META_GRAPH_HOSTS)
 
     def _sanitize(self, message: str) -> str:
         return sanitize_text(message, self.settings.sensitive_values())
@@ -91,6 +159,7 @@ class OfficialInstagramAPIAdapter(PublishingAdapter):
         response: httpx.Response,
         *,
         during_publish: bool = False,
+        during_verify: bool = False,
     ) -> None:
         """Inspect Graph API error payload and raise a typed MigrationError."""
         status = response.status_code
@@ -111,8 +180,13 @@ class OfficialInstagramAPIAdapter(PublishingAdapter):
         safe_msg = self._sanitize(raw_msg)
         low = safe_msg.lower()
 
-        # Authentication / Expired token
-        if code == 190 or subcode in (463, 467) or "session has expired" in low or "token" in low and status == 401:
+        # Authentication / Expired token (MUST pause workflow even during verify!)
+        if (
+            code == 190
+            or subcode in (463, 467)
+            or "session has expired" in low
+            or ("token" in low and status == 401)
+        ):
             raise ExpiredAccessTokenError(
                 f"Instagram access token expired or invalid (code={code}): {safe_msg}"
             )
@@ -126,14 +200,29 @@ class OfficialInstagramAPIAdapter(PublishingAdapter):
             raise SecurityChallengeError(
                 f"Instagram requires security verification or challenge resolution: {safe_msg}"
             )
-        if code in (10, 200, 368) or "action is blocked" in low or "restricted" in low or status == 403:
+        if (
+            code in (10, 200, 368)
+            or "action is blocked" in low
+            or "restricted" in low
+            or status == 403
+        ):
             raise AccountRestrictionError(
                 f"Instagram account or permission restriction (code={code}): {safe_msg}"
             )
 
         # Rate limiting
-        if status == 429 or code in (4, 17, 32, 613) or "rate limit" in low or "publishing limit" in low:
+        if (
+            status == 429
+            or code in (4, 17, 32, 613)
+            or "rate limit" in low
+            or "publishing limit" in low
+        ):
             raise RateLimitError(f"Instagram API rate limit reached (code={code}): {safe_msg}")
+
+        if during_verify:
+            raise PublicationVerificationError(
+                f"Could not verify published post (HTTP {status}, code={code}): {safe_msg}"
+            )
 
         # Media validation errors from Meta
         if code in (352, 2207026, 2207027) or "unsupported video" in low or "invalid media" in low:
@@ -176,7 +265,7 @@ class OfficialInstagramAPIAdapter(PublishingAdapter):
             if request.on_container_created:
                 request.on_container_created(container_id)
 
-            # Step 2: Upload binary bytes directly to rupload if using resumable mode
+            # Step 2: Stream binary bytes directly to validated Meta rupload endpoint
             if self.settings.instagram_upload_mode == "resumable":
                 self._upload_resumable_bytes(
                     client=client,
@@ -258,23 +347,33 @@ class OfficialInstagramAPIAdapter(PublishingAdapter):
         request: PublishRequest,
     ) -> None:
         if upload_uri:
-            target_url = upload_uri
+            raw_target = upload_uri
         else:
             base = self.settings.instagram_upload_base_url.rstrip("/")
             version = self.settings.instagram_graph_api_version.strip("/")
-            target_url = f"{base}/ig-api-upload/{version}/{container_id}"
+            raw_target = f"{base}/ig-api-upload/{version}/{container_id}"
+
+        # CRITICAL: Validate destination host & HTTPS scheme BEFORE attaching OAuth credentials
+        target_url = validate_trusted_meta_url(
+            raw_target,
+            allowed_hosts=TRUSTED_META_UPLOAD_HOSTS,
+        )
 
         file_size = request.media_path.stat().st_size
         headers = {
             "Authorization": f"OAuth {token}",
             "offset": "0",
             "file_size": str(file_size),
+            "Content-Length": str(file_size),
             "Content-Type": "application/octet-stream",
         }
 
         try:
-            with request.media_path.open("rb") as fh:
-                resp = client.post(target_url, content=fh.read(), headers=headers)
+            resp = client.post(
+                target_url,
+                content=_iter_file_chunks(request.media_path, chunk_size=self._chunk_size),
+                headers=headers,
+            )
         except httpx.HTTPError as exc:
             raise NetworkFailureError(
                 f"Network error during resumable upload: {self._sanitize(str(exc))}"
@@ -371,9 +470,7 @@ class OfficialInstagramAPIAdapter(PublishingAdapter):
                 ) from exc
 
             if resp.status_code >= 400:
-                raise PublicationVerificationError(
-                    f"Could not verify published post {post_id} (HTTP {resp.status_code})."
-                )
+                self._handle_api_error(resp, during_verify=True)
 
             payload = resp.json()
             verified_id = str(payload.get("id") or "")

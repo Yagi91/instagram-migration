@@ -43,6 +43,7 @@ from app.schemas.migration import (
     ReconcileRequest,
     RunNextRequest,
     RunNextResponse,
+    ScheduleDueResponse,
     ScheduleUpdateRequest,
     StatisticsResponse,
     StatusResponse,
@@ -185,6 +186,14 @@ def get_statistics(
     engine: MigrationEngine = Depends(get_engine),
 ) -> StatisticsResponse:
     return StatisticsResponse(**engine.get_statistics())
+
+
+@router.get("/api/schedule/due", response_model=ScheduleDueResponse, tags=["Control"])
+def get_schedule_due(
+    _auth: str = Depends(require_api_auth),
+    engine: MigrationEngine = Depends(get_engine),
+) -> ScheduleDueResponse:
+    return ScheduleDueResponse(**engine.get_schedule_due())
 
 
 @router.get("/api/migrations", response_model=MigrationListResponse, tags=["Migrations"])
